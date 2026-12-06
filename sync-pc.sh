@@ -6,12 +6,12 @@
 #   sh sync-pc.sh --device   只装设备
 #   sh sync-pc.sh --pc       只推 PC
 #
-# 环境变量：DEV（默认 cpz）、PCDIR（默认下面的路径）
+# 环境变量：DEV（默认 cpz）、PCDIR（PC 侧目标目录，默认 $HOME/cpzcat）
 set -e
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 DEV=${DEV:-cpz}
-PCDIR=${PCDIR:-D:\\VibeCoding\\2026\\2026-11\\cardputerzero\\bt-keyboard}
+PCDIR=${PCDIR:-$HOME/cpzcat}
 FILES="cpzbtkbd.py install.sh mkicon.py sync-pc.sh"
 TARBALL=/tmp/btkbd-sync.tgz
 
