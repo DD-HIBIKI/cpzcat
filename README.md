@@ -2,6 +2,10 @@
 
 **把 M5Stack Cardputer Zero 变成一只会敲键盘的 KuroCat 桌宠 —— 顺手，它还是一把真正的蓝牙键盘。**
 
+> **非官方移植**：本项目把 [KuroCat](https://github.com/qianyiai/KuroCat) 的 2D/3D 引擎、美术与
+> 机械键音搬到 Cardputer Zero 上（上游 MIT，© qianyiai 与贡献者）。KuroCat 本体是桌面程序，
+> 官方站点为 kurocat.org —— 与本项目无隶属关系。
+
 [简体中文](README.md) · [English](README.en.md)
 
 ![CPZ Cat](screenshots/hero.png)

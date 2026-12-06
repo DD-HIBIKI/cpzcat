@@ -2,6 +2,10 @@
 
 **Turns an M5Stack Cardputer Zero into a desk cat that types along with you — and a real Bluetooth keyboard while it's at it.**
 
+> **Unofficial port.** This project brings [KuroCat](https://github.com/qianyiai/KuroCat)'s 2D/3D engines,
+> artwork and mechanical key sounds to the Cardputer Zero (upstream MIT, © qianyiai and contributors).
+> KuroCat itself is a desktop app; its official site is kurocat.org — this project is not affiliated with it.
+
 [简体中文](README.md) · [English](README.en.md)
 
 ![CPZ Cat](screenshots/hero.png)

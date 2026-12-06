@@ -38,7 +38,7 @@
 > • **快捷键本地拦截**：所有 `Alt+` 组合在设备上消费掉，绝不会发给配对的手机或电脑。
 >
 > 全部 320×170 商店截图均由应用自带引擎直接渲染。2D/3D 引擎、美术与机械键音移植自
-> KuroCat（MIT，© qianyiai 与贡献者），本应用同样以 MIT 开源。
+> KuroCat（MIT，© qianyiai 与贡献者）；本应用是非官方移植，同样以 MIT 开源。
 
 **v1.3.1 更新说明（中文）**：
 
@@ -96,8 +96,8 @@
 > the paired phone or computer.
 >
 > All 320x170 store screenshots are rendered directly by the app's own engines. The 2D/3D engines,
-> artwork and key sounds are ported from KuroCat (MIT, (c) qianyiai and contributors); this app is
-> MIT licensed as well.
+> artwork and key sounds are ported from KuroCat (MIT, (c) qianyiai and contributors); this is an
+> unofficial port, MIT licensed as well.
 
 **v1.3.1 Release Notes (English)**:
 
@@ -178,7 +178,11 @@ git grep -n -I -E 'device_pass=|PASSWORD=|SUDO_PASS=.{6,}' -- . ':!*.md' || echo
 # 1) 隐私检查：文档/配置里不得出现个人局域网 IP、本机路径或私钥
 git grep -n -E '192\.168\.|/home/pi/|C:\\\\|BEGIN .*PRIVATE|ghp_' -- '*.json' '*.md'
 
-# 2) 清单一致性：summary 长度、截图尺寸、图标尺寸、版本号
+# 2) 归属检查：商店文案必须保留 KuroCat (MIT) 归属，并写明“非官方移植 / unofficial port”
+git grep -n -i 'kurocat' -- app-builder.json docs/STORE-LISTING.md | wc -l   # 期望 >= 4
+git grep -n -i 'unofficial\|非官方' -- app-builder.json docs/STORE-LISTING.md | wc -l  # 期望 >= 2
+
+# 3) 清单一致性：summary 长度、截图尺寸、图标尺寸、版本号
 python3 - <<'PY'
 import json
 from PIL import Image
