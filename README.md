@@ -152,6 +152,8 @@ deploy.ps1               Windows 一键编译 + 打包 + 部署
 screenshots/             README 用的实机渲染图（`--demo-snapshots` 生成）
 proto/                   早期的可行性探针与草图（保留作证据，不参与构建）
 docs/ble-hid-notes.md    BLE HID 层的实现要点与踩坑记录
+docs/STORE-LISTING.md   M5 商店上架文案（中英）与提交清单
+app-builder.json         M5 商店机器可读清单（标题/简介/分类/权限/截图）
 ```
 
 ## 已知限制

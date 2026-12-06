@@ -157,6 +157,8 @@ deploy.ps1               one-command build + package + deploy from Windows
 screenshots/             on-device renders used by this README (`--demo-snapshots`)
 proto/                   early feasibility probes and sketches (kept as evidence, not built)
 docs/ble-hid-notes.md    BLE HID implementation notes and pitfalls (Chinese)
+docs/STORE-LISTING.md   M5 store listing copy (zh + en) and submission checklist
+app-builder.json         Machine-readable store manifest (title/summary/category/permissions/shots)
 ```
 
 ## Known limits
