@@ -30,6 +30,15 @@ sh install.sh
 依赖：`python3-dbus`、`python3-gi`（Raspberry Pi OS 自带）、bluez ≥ 5.5x。
 装完**重启启动器**（或重启设备）图标才出现。
 
+## 一条命令同步（`sync-pc.sh`）
+
+```sh
+sh sync-pc.sh                 # 生成图标 → 装设备 → 推 PC 仓库副本 → 三处校验 md5
+sh sync-pc.sh --check         # 只比对三处 md5
+sh sync-pc.sh --device / --pc # 只做一半
+SUDO_PASS='设备密码' sh sync-pc.sh   # 设备 sudo 需要密码时
+```
+
 ## 用法
 
 1. 设备上点 **BT Keyboard**
