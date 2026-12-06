@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Rust build output
+target/
+
+# Build artefacts
+packaging/stage/
+dist/
+*.deb
+*.tgz
+*.tar.gz
+*.b64
+
+# Local credentials (never commit)
+.device_pass
+*.pem
+*.key
+.env
+id_rsa*
+
+# Logs and OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
