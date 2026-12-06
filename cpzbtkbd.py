@@ -16,6 +16,7 @@ import os
 import queue
 import select
 import signal
+import socket
 import sys
 import termios
 import threading
@@ -38,6 +39,34 @@ def log(msg):
     except Exception:
         pass
 
+
+# --------------------------------------------------------------- screen hook
+# Every keystroke is also announced to the on-device pet (cpzcat) over a unix
+# datagram socket. Best effort: if the pet is not running, the send is dropped.
+
+KEY_SOCK = "/tmp/cpzcat.keys"
+_key_sock = [None]
+
+
+def _key_socket():
+    if _key_sock[0] is None:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            s.setblocking(False)
+            _key_sock[0] = s
+        except OSError:
+            _key_sock[0] = False
+    return _key_sock[0] or None
+
+
+def notify_ui(count=1):
+    s = _key_socket()
+    if not s:
+        return
+    try:
+        s.sendto(b"k" * count, KEY_SOCK)
+    except OSError:
+        pass
 
 BLUEZ = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
@@ -652,6 +681,7 @@ class BtKeyboard(object):
 
     def key(self, mods, usage):
         self.q.put((mods, usage))
+        notify_ui()
 
     def _sender_loop(self):
         while True:

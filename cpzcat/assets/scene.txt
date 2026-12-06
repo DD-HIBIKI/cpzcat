@@ -1,0 +1,10 @@
+screen 320 170
+body_size 126 123
+tail_size 62 61
+tail_offset 126.88 0.0
+feet_x 160
+feet_y 164
+scale 0.26
+mesh_verts 3249
+mesh_indices 12048
+zmax 27.06
