@@ -11,7 +11,7 @@
 - 每个字符发「按下 + 10 ms 抬起」两帧（无长按重复）
 - 特性：`2A4A` HID Info、`2A4B` Report Map、`2A4C` Control Point、`2A4D` Report(in/out)、
   `2A4E` Protocol Mode、`2A22/2A32` Boot Report；全部带 `encrypt-*` 权限
-- 广播：`LocalName=CPZ Keyboard`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`
+- 广播：`LocalName=CPZ Cat`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`
 - 多主机：最多 3 个通道槽位（`~/.config/cpzbtkbd_hosts.json`），切槽时先断开旧连接再连新目标
 - 日志：`/tmp/cpzbtkbd.log`（连接 / 订阅 / 每次按键），排障先看它
 

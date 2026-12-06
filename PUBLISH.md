@@ -2,6 +2,21 @@
 
 > Metadata values below mirror [`app-builder.json`](app-builder.json). Update both together when bumping versions.
 
+## Status
+
+| Item | Value |
+|---|---|
+| 上架前审阅修正 | ✅ 已提交 `758213b`（12 文件 +246/−44，**未 push**） |
+| 静态验证 | ✅ 设备 `cargo check --release` / `cargo build --release` 零警告；`py_compile` 通过 |
+| CLI 探测 | ✅ `cpzcat --version` → `cpzcat 1.3.1` 立即退出，不碰 EGL/fb0/音频 |
+| 多设备切换实测 | ⬜ **未测**（`Alt+1/2/3` / `Alt+P` / `Alt+Backspace`） |
+| 3.5 mm 耳机插拔实测 | ⬜ **未测**（`EV_SW` / `SW_HEADPHONE_INSERT`） |
+| 重新编译并打包 `.deb` | ⬜ 待前两项通过后在设备上做 |
+| 推送 GitHub / 提交商店 | ⬜ 待所有 gate 通过 |
+
+> ⚠️ 现阶段**不要上传**：商店文案与 `.deb` Description 已把「3 主机切换」「耳机自动戴耳机」
+> 写成既成功能。两项实测通过后即可提交；若任一不通过，先改这两处文案再上架。
+
 ## Package
 
 | Field | Value |
@@ -62,3 +77,9 @@ Run before building the final store `.deb` and uploading to <https://dev.cardput
 4. **Metadata & Security Hygiene**:
    - Confirm `app-builder.json` `store.source_repo` is `https://github.com/DD-HIBIKI/cpzcat`, summaries are ≤80 chars, 6 screenshots are `320×170`, icon is `256×256`.
    - Confirm `.device_pass`, `**/target/`, `**/packaging/stage/`, and `*.deb` are ignored and untracked, and no personal paths or secrets appear in tracked files.
+
+## Known loose ends
+
+- `cpzcat/src/hud.rs` 与 `cpzcat/src/main.rs` 里 HUD 主机的初始占位字符串仍是 `CPZ Keyboard`
+  （真机连上后会立即被真实设备名覆盖，仅断连时短暂可见）。属代码文案，未在本次文档提交中修改。
+- `bt-keyboard/cpzcat/scripts/pack_typing_sounds.py` 已改为读环境变量/参数，默认不再指向作者本机路径。

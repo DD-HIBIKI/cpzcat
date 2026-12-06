@@ -88,15 +88,21 @@ sudo systemctl --user restart APPLaunch.service
 > 注：安装包不包含 `DEBIAN/postinst` 维护脚本；如开发机上曾安装过旧版 `btkbd.desktop` / `btkbd.png`，请手动删除：
 > `sudo rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png`
 
+> 版本与参数：`cpzcat --version` / `cpzcat --help` —— 只打印后退出，
+> 不会初始化 GPU、framebuffer、evdev 耳机监听或音频。
+
 ## 使用
 
 1. 桌面点 **CPZ Cat**，猫出现；
-2. 手机：设置 → 蓝牙 → 选 **CPZ Keyboard** → 手机弹 6 位码，设备 HUD 同时显示 `PAIRING CODE`
+2. 手机：设置 → 蓝牙 → 选 **CPZ Cat** → 手机弹 6 位码，设备 HUD 同时显示 `PAIRING CODE`
    → 在手机上确认（程序自动接受，码只用于核对）；
 3. 之后在手机上打字即可，猫会跟着动；
 4. 退出：**长按 `Esc` 3 秒**（或 `Alt+Esc` / `Ctrl+\`）。
 
 > 配对信息由 BlueZ 保存，重启不用重配。App 必须在前台——按键只给前台程序。
+>
+> 手机蓝牙列表里的名字是 **CPZ Cat**（旧版叫 `CPZ Keyboard`）。改名不影响已配对设备；
+> 若手机上仍显示旧名，忽略该设备后重配一次即可刷新。
 
 ### 快捷键（全部本地拦截，不会发给配对的主机）
 

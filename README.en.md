@@ -88,16 +88,22 @@ sudo systemctl --user restart APPLaunch.service
 The package installs `/usr/local/bin/cpzcat` (renderer), `/usr/lib/cpzbtkbd/cpzbtkbd.py` (BLE keyboard),
 `/usr/local/bin/cpzbtkbd` (wrapper), `cpzcat.desktop` and the launcher icon.
 
+> Version and flags: `cpzcat --version` / `cpzcat --help` — they print and exit without
+> initialising the GPU, framebuffer, evdev headphone listener or audio.
+
 ## Usage
 
 1. Tap **CPZ Cat** on the desktop — the cat appears.
-2. On your phone: Settings → Bluetooth → **CPZ Keyboard**. The phone shows a 6-digit code and the device
+2. On your phone: Settings → Bluetooth → **CPZ Cat**. The phone shows a 6-digit code and the device
    HUD shows `PAIRING CODE`; confirm on the phone (the app accepts automatically — the code is only for checking).
 3. Type on the phone; the cat reacts.
 4. Quit: **hold `Esc` for 3 seconds** (or `Alt+Esc` / `Ctrl+\`).
 
 > Pairings are stored by BlueZ, so reboots don't need re-pairing. The app must stay in the foreground —
 > the launcher only delivers keys to the focused app.
+>
+> The device advertises as **CPZ Cat** (it used to be `CPZ Keyboard`). Renaming does not break existing
+> bonds; if your phone still shows the old name, forget the device and pair once more.
 
 ### Shortcuts (all consumed locally, never sent to the host)
 
