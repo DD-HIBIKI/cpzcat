@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Build a Debian/Raspberry Pi OS ARM64 .deb package for CPZ Cat 1.0.0.
+"""Build a Debian/Raspberry Pi OS ARM64 .deb package for CPZ Cat 1.3.1.
 
-Packages the unified KuroCat 2D animated BLE HID keyboard app:
-  - /usr/local/bin/cpzcat                      (ARM64 Rust VC4/GLES2 2D renderer)
+Packages the unified KuroCat 2D/3D animated BLE HID keyboard app:
+  - /usr/local/bin/cpzcat                      (ARM64 Rust VC4/GLES2 2D/3D renderer)
   - /usr/lib/cpzbtkbd/cpzbtkbd.py              (BLE HOGP keyboard + KuroCat launcher)
   - /usr/local/bin/cpzbtkbd                    (executable wrapper)
   - /usr/share/APPLaunch/applications/cpzcat.desktop
   - /usr/share/APPLaunch/share/images/cpzcat.png
-and removes the legacy btkbd.desktop / btkbd.png entry in postinst.
+
+Contains no DEBIAN maintainer scripts (no postinst) for App Store compliance.
 """
 from __future__ import annotations
 
@@ -117,7 +118,7 @@ def main() -> int:
     )
     desktop.chmod(0o644)
 
-    # 4. DEBIAN control + postinst (cleans up legacy BT Keyboard desktop icon)
+    # 4. DEBIAN control (no maintainer scripts for App Store compliance)
     control = root / "DEBIAN/control"
     control.write_text(
         f"Package: cpzcat\n"
@@ -126,7 +127,7 @@ def main() -> int:
         f"Priority: optional\n"
         f"Architecture: arm64\n"
         f"Maintainer: HIBIKI <DD-HIBIKI@users.noreply.github.com>\n"
-        f"Depends: python3, python3-dbus, python3-gi, bluez, libegl1, libgles2, libx11-6\n"
+        f"Depends: python3, python3-dbus, python3-gi, bluez, libegl1, libgles2, alsa-utils, pipewire-bin\n"
         f"Description: CPZ Cat {ver} - KuroCat 2D/3D animated BLE keyboard for Cardputer Zero\n"
         f" Turns Cardputer Zero into a BLE HID over GATT (HOGP) keyboard with\n"
         f" switchable native VC4 GLES2 KuroCat 2D & 3D pets, 6 cat breeds, hardware\n"
@@ -136,19 +137,6 @@ def main() -> int:
         newline="\n",
     )
     control.chmod(0o644)
-
-    postinst = root / "DEBIAN/postinst"
-    postinst.write_text(
-        "#!/bin/sh\n"
-        "set -e\n"
-        "# Remove legacy standalone BT Keyboard launcher entry (superseded by CPZ Cat)\n"
-        "rm -f /usr/share/APPLaunch/applications/btkbd.desktop \\\n"
-        "      /usr/share/APPLaunch/share/images/btkbd.png\n"
-        "exit 0\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    postinst.chmod(0o755)
 
     for item in root.rglob("*"):
         if item.is_dir():

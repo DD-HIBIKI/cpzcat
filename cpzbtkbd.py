@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """cpzbtkbd - Cardputer Zero as a Bluetooth (BLE HID / HOGP) keyboard.
 
-Reads the terminal (whatever the launcher's VT gives us: letters, Fn symbols,
-escape sequences) and forwards it to a paired phone as standard HID keystrokes.
+Reads physical keystrokes directly from Linux evdev (/dev/input/cardputer-zero-internal,
+tca8418c 3-layer matrix; --stdin VT fallback available) and forwards them over
+BLE HID over GATT (service 0x1812) while driving the on-device cpzcat pet HUD.
 
-Protocol: HID over GATT (service 0x1812).  Tested against iOS / Android / Linux.
-Multiple hosts may pair; input is delivered to every host that is subscribed.
+Local hotkeys (intercepted on device, never forwarded to the paired host):
+  - Alt+1 / Alt+2 / Alt+3 : switch between up to 3 paired BLE host slots
+  - Alt+P                 : pair a new host (prefers an empty slot)
+  - Alt+Backspace         : unbind/clear active slot and re-open pairing
+  - Alt+D                 : toggle 2D / 3D renderer
+  - Alt+C / Shift+Alt+C   : cycle 6 official KuroCat coats
+  - Alt+M                 : mute / unmute mechanical key sounds
+  - Alt+H                 : toggle gaming headset (3.5mm jack auto-detects)
+  - Alt+Q / Alt+W / Alt+E : orbit 3D camera left / reset / right
 
-Quit with Ctrl+\\  (0x1c) or Ctrl+Q (0x11).
+Quit by holding Esc for 3 seconds (visual countdown), Alt+Esc, or Ctrl+\\
+(a short Esc tap still forwards ESC to the paired host).
 """
 
 import argparse
@@ -752,7 +761,7 @@ def ui(text, clear=False):
 # ------------------------------------------------------------------- app
 
 class BtKeyboard(object):
-    def __init__(self, name="CPZ Keyboard", quiet=False):
+    def __init__(self, name="CPZ Cat", quiet=False):
         self.name = name
         self.quiet = quiet
         self.sent = 0
@@ -1657,7 +1666,7 @@ def dump_keys():
 
 def main():
     ap = argparse.ArgumentParser(description="CPZ as a BLE HID keyboard")
-    ap.add_argument("--name", default="CPZ Keyboard")
+    ap.add_argument("--name", default="CPZ Cat")
     ap.add_argument("--quiet", action="store_true", help="no screen output")
     ap.add_argument("--no-cat", action="store_true",
                     help="use plain text terminal UI instead of KuroCat fb0 UI")

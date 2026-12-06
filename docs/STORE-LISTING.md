@@ -164,6 +164,9 @@ cd CardputerZero-AppBuilder
 ```
 
 > `package_name` / `version` 必须与 `.deb` 内的 `control` 一致（当前 `cpzcat` / `1.3.1`）。
+>
+> 为满足商店门户对 maintainer script 的检查要求，`.deb` 不再包含 `DEBIAN/postinst`；如开发机上仍残留旧版 `btkbd.desktop` / `btkbd.png`，需手动删除：
+> `sudo rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png`
 
 ---
 

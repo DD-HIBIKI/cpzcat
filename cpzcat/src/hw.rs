@@ -184,16 +184,18 @@ fn read_cmdline(pid: c_int) -> Vec<String> {
 }
 
 pub fn resume_all_held() {
-    if let Ok(mut guard) = HELD_PIDS.lock() {
-        for &pid in guard.iter() {
-            if pid > 1 {
-                unsafe {
-                    kill(pid, SIGCONT);
-                }
+    let mut guard = match HELD_PIDS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for &pid in guard.iter() {
+        if pid > 1 {
+            unsafe {
+                kill(pid, SIGCONT);
             }
         }
-        guard.clear();
     }
+    guard.clear();
 }
 
 pub struct DesktopGuard {

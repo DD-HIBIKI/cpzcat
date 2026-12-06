@@ -18,14 +18,15 @@ Slot order:
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import math
+import os
 import re
 import struct
 from pathlib import Path
 
-SRC_TS = Path(r"C:\Users\wangy\AppData\Local\KuroCat\dev\kurocat\src\typingSoundData.ts")
-OUT_BIN = Path(__file__).resolve().parent.parent / "src" / "typing_sounds.bin"
+DEFAULT_OUT_BIN = Path(__file__).resolve().parent.parent / "src" / "typing_sounds.bin"
 TARGET_SR = 48000
 
 SLOTS = [
@@ -86,13 +87,59 @@ def resample_cubic(src: list[int], src_sr: int, dst_sr: int) -> list[int]:
     return out
 
 
+def resolve_src_path(cli_src: str | None) -> Path:
+    raw = cli_src or os.environ.get("KUROCAT_SRC", "").strip()
+    if not raw:
+        raise SystemExit(
+            "Missing KuroCat source path. Pass --src <path/to/typingSoundData.ts or KuroCat repo> "
+            "or set environment variable KUROCAT_SRC."
+        )
+    p = Path(raw).expanduser()
+    if p.is_dir():
+        cand = p / "src" / "typingSoundData.ts"
+        if cand.is_file():
+            return cand
+        cand2 = p / "typingSoundData.ts"
+        if cand2.is_file():
+            return cand2
+        raise SystemExit(f"Could not find typingSoundData.ts under directory: {p}")
+    if not p.is_file():
+        raise SystemExit(f"Source file not found: {p}")
+    return p
+
+
 def main() -> None:
-    txt = SRC_TS.read_text(encoding="utf-8")
+    ap = argparse.ArgumentParser(
+        description="Pack KuroCat typingSoundData.ts WAV clips into 48 kHz mono S16_LE typing_sounds.bin."
+    )
+    ap.add_argument(
+        "src_pos",
+        nargs="?",
+        default=None,
+        help="Path to KuroCat typingSoundData.ts or KuroCat repo directory (overrides KUROCAT_SRC)",
+    )
+    ap.add_argument(
+        "--src",
+        dest="src_opt",
+        default=None,
+        help="Path to KuroCat typingSoundData.ts or KuroCat repo directory (overrides KUROCAT_SRC)",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT_BIN,
+        help=f"Output binary path (default: {DEFAULT_OUT_BIN})",
+    )
+    args = ap.parse_args()
+    src_ts = resolve_src_path(args.src_opt or args.src_pos)
+    out_bin: Path = args.out
+
+    txt = src_ts.read_text(encoding="utf-8")
     raw_map = dict(re.findall(r'(\w+):\s*"([A-Za-z0-9+/=]+)"', txt))
     clips: list[list[int]] = []
     for slot in SLOTS:
         if slot not in raw_map:
-            raise SystemExit(f"Missing slot {slot} in {SRC_TS}")
+            raise SystemExit(f"Missing slot {slot} in {src_ts}")
         sr, samples = parse_wav_mono16(base64.b64decode(raw_map[slot]))
         rs = resample_cubic(samples, sr, TARGET_SR)
         peak = max(abs(s) for s in rs) if rs else 0
@@ -108,8 +155,8 @@ def main() -> None:
     for c in clips:
         buf.extend(struct.pack(f"<{len(c)}h", *c))
 
-    OUT_BIN.write_bytes(bytes(buf))
-    print(f"Wrote {OUT_BIN} ({len(buf):,} bytes, {len(buf)/1024:.1f} KB)")
+    out_bin.write_bytes(bytes(buf))
+    print(f"Wrote {out_bin} ({len(buf):,} bytes, {len(buf)/1024:.1f} KB)")
 
 
 if __name__ == "__main__":

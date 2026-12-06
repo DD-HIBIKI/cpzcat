@@ -85,6 +85,9 @@ sudo systemctl --user restart APPLaunch.service
 安装内容：`/usr/local/bin/cpzcat`（渲染器）、`/usr/lib/cpzbtkbd/cpzbtkbd.py`（BLE 键盘）、
 `/usr/local/bin/cpzbtkbd`（启动包装）、`cpzcat.desktop` + 图标。
 
+> 注：安装包不包含 `DEBIAN/postinst` 维护脚本；如开发机上曾安装过旧版 `btkbd.desktop` / `btkbd.png`，请手动删除：
+> `sudo rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png`
+
 ## 使用
 
 1. 桌面点 **CPZ Cat**，猫出现；

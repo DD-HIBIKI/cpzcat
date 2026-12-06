@@ -531,10 +531,57 @@ fn write_ppm(path: &str, rgb: &[u8]) {
     f.write_all(rgb).unwrap();
 }
 
+fn print_help() {
+    println!(
+        "cpzcat {} - KuroCat 2D/3D native framebuffer renderer for Cardputer Zero\n\
+         \n\
+         Usage: cpzcat [OPTIONS]\n\
+         \n\
+         Options:\n\
+           -V, --version           Print version and exit without touching EGL/fb0/audio\n\
+           -h, --help              Print this help message and exit\n\
+               --mode <2d|3d>      Renderer mode (default: saved pref or 3d)\n\
+               --skin <name>       Coat skin: black|orange-tabby|calico|tuxedo|ragdoll|siamese\n\
+               --bg <theme>        Backdrop theme: teal|dark|warm (default: teal)\n\
+               --hud / --no-hud    Enable or disable left-column 1x pixel BT HUD\n\
+               --no-collar         Hide red collar and bell\n\
+               --headset           Force gaming headset on\n\
+               --no-headset        Force gaming headset off\n\
+               --mute / --no-sound Start with mechanical key sounds muted\n\
+               --sound             Start with mechanical key sounds enabled\n\
+               --fps <num>         Frame rate cap (default: 33)\n\
+               --seconds <num>     Auto-exit after N seconds (0 = run until signal)\n\
+               --demo-snapshots <dir> Render offline 2D/3D PPM snapshots without /dev/fb0",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 // -------------------------------------------------------------------- main
 fn main() {
-    let (saved_mode_3d, saved_skin, saved_muted) = load_prefs();
     let args: Vec<String> = env::args().collect();
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "-V" | "--version" => {
+                println!("cpzcat {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // panic = "abort" skips Drop on panic, so ensure any SIGSTOPped desktop helpers
+    // are always resumed via SIGCONT before aborting.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        hw::resume_all_held();
+        default_hook(info);
+    }));
+
+    let (saved_mode_3d, saved_skin, saved_muted) = load_prefs();
     let mut mode_3d = saved_mode_3d.unwrap_or(true); // Default 3D when fresh, preserves user's choice
     let mut skin = saved_skin.unwrap_or(CatSkin::Black);
     let mut muted = saved_muted.unwrap_or(false);

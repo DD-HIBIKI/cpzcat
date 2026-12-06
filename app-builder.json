@@ -21,7 +21,7 @@
     ],
     "icon": "packaging/icon-256.png",
     "license": "MIT",
-    "source_repo": "https://github.com/DD-HIBIKI/filmbox",
+    "source_repo": "https://github.com/DD-HIBIKI/cpzcat",
     "author": {
       "github": "DD-HIBIKI",
       "display_name": "HIBIKI"
