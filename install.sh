@@ -10,6 +10,12 @@ set -e
 DEV=${DEV:-cpz}
 DIR=$(cd "$(dirname "$0")" && pwd)
 
+# 密码优先级：$SUDO_PASS > $PASSFILE（默认 shared/cardputer-zero/.device_pass，600）> sudo -n
+PASSFILE=${PASSFILE:-$(dirname "$DIR")/.device_pass}
+if [ -z "$SUDO_PASS" ] && [ -r "$PASSFILE" ]; then
+    SUDO_PASS=$(cat "$PASSFILE")
+fi
+
 echo "== copy files =="
 scp -q "$DIR/cpzbtkbd.py" "$DIR/mkicon.py" "$DEV:/tmp/"
 
