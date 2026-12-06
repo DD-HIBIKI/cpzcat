@@ -1,82 +1,176 @@
-# BT Keyboard — 把 Cardputer Zero 当蓝牙键盘
+# CPZ Cat · KuroCat on Cardputer Zero
 
-在 CPZ（Raspberry Pi CM0 / Debian 13 aarch64）上跑一个**纯用户态**的
-**BLE HID over GATT（HOGP，HID 服务 0x1812）键盘**：
-读启动器终端里的输入，转成标准 HID 报文发给手机 / 平板 / 电脑。
+**把 M5Stack Cardputer Zero 变成一只会敲键盘的 KuroCat 桌宠 —— 顺手，它还是一把真正的蓝牙键盘。**
 
-- ✅ iPhone 实测：字母、大小写、数字、Fn 符号、回车/退格/方向键全部正确
-- ✅ 不需要内核模块、不需要 uinput、不需要经典蓝牙 HID
-- ✅ 启动器里有独立图标，退出后不占资源
+[简体中文](README.md) · [English](README.en.md)
 
-> 与 `cybercam/` 同级，属于 Cardputer Zero 的自写 App。
-> 首次完成 2026-11-22。
+![CPZ Cat](screenshots/hero.png)
 
-## 装到设备
+## 它是什么
 
-```bash
-# 从手机 iSH（能 ssh cpz）：
-sh install.sh
+Cardputer Zero（简称 CPZ）是一台拇指大小的 Linux 掌机：Raspberry Pi CM0、四核 Cortex-A53、512 MB 内存、
+一块 320×170 的 RGB565 小屏，外加蓝牙、麦克风和 3.5 mm 耳机孔。
+
+这个项目给它装上两样东西，并且把它们缝在一起：
+
+1. **一把 BLE HID 键盘**（HID over GATT，服务 `0x1812`）——手机 / 平板 / 电脑配对后直接打字；
+2. **一只猫**——KuroCat 的 2D 矢量引擎与 3D 程序化引擎，1:1 移植到 VC4 GPU 上。
+
+猫吃的就是你敲的键：键帽亮起、爪子抬起、WPM 攀升，困了打哈欠、插上耳机就戴上电竞耳机、
+还能换花色、切设备。所有 `Alt+` 组合都在本地拦截，绝不会漏给配对的手机。
+
+> KuroCat 桌面版跑在 PC 上（Rust + Tauri，~76 MB）。这里没有 WebView、没有模型文件：
+> 2D 是参数化矢量猫，3D 是纯程序化网格 + 手写 GLSL，整个二进制 773 KB。
+
+## 亮点
+
+| | |
+|---|---|
+| **2D / 3D 双引擎** | `Alt+D` 实时切换，自动记住上次选择（`~/.config/cpzcat.conf`） |
+| **6 套官方花色** | `KURO` 黑猫 / `TABBY` 橘猫 / `CALICO` 三花 / `TUXEDO` 奶牛 / `RAGDOLL` 布偶 / `SIAMESE` 暹罗，`Alt+C` 循环 |
+| **3 通道多设备** | 最多 3 台已配对设备一键切换（`Alt+1/2/3`），切设备时屏蔽旧设备抢连，绝不串键 |
+| **原生 HUD** | 左侧 1× 像素面板：BLE 状态、通道灯、主机名、配对码、键帽、KEY/WPM、模式/花色/静音/耳机 |
+| **机械键盘音效** | 18 段上游采样，48 kHz 低延迟混音（PipeWire `pw-cat` 10 ms，回退 ALSA），`Alt+M` 静音 |
+| **3.5 mm 硬件检测** | 读 `EV_SW / SW_HEADPHONE_INSERT`，插耳机猫就戴上 RGB 电竞耳机，拔出自动摘 |
+| **不闪屏** | `Terminal=false` 原生全屏 + `DesktopGuard` 暂停启动器重绘，顶部状态栏不再闪 |
+| **安全退出** | 长按 `Esc` 3 秒（带 `3S/2S/1S` 倒计时）回桌面；短按 `Esc` 仍正常发给主机 |
+| **3D 视角** | `Alt+Q` / `Alt+E` 左右微转，`Alt+W` 回正 |
+
+## 截图
+
+3D 程序化引擎 —— 一体梨形猫身、GPU 顶点弯腰/转头、丝绒棚拍光照、解析式曲面眼睛、动态爪与尾、红项圈金铃铛：
+
+![3D skins](screenshots/skins_3d.png)
+
+2D 矢量引擎 —— 240 Hz 弹簧脊柱、贝塞尔猫耳、追键目光、打哈欠、飞机耳：
+
+![2D skins](screenshots/skins_2d.png)
+
+情绪与交互（耳机检测 / 打哈欠 / 生气）：
+
+![moods](screenshots/moods_3d.png)
+
+## 硬件与系统要求
+
+- **M5Stack Cardputer Zero**（Raspberry Pi CM0 · 4×Cortex-A53 · 512 MB · 320×170 RGB565 · BLE · 3.5 mm）
+- Debian 13 (trixie) aarch64，BlueZ ≥ 5.5x，PipeWire 或 ALSA 任一
+- 运行时依赖：`python3-dbus`、`python3-gi`（系统自带）
+- 构建：Rust stable（实测 1.100，设备本机 `cargo`）+ Python 3
+
+## 安装
+
+**一键（Windows → CPZ，推荐）**
+
+```powershell
+.\deploy.ps1
 ```
 
-`install.sh` 会 `scp` 三个文件到设备再 `sudo` 安装：
+它会：编译 ARM64 版 `cpzcat` → 打包 `cpzcat_<ver>_arm64.deb` → 用 `sudo -S` 安装到设备 →
+重启 `APPLaunch`，桌面上出现 **CPZ Cat** 图标。
 
-| 目标 | 内容 |
-|---|---|
-| `/usr/lib/cpzbtkbd/cpzbtkbd.py` | 主程序 |
-| `/usr/local/bin/cpzbtkbd` | 启动包装（exec python3） |
-| `/usr/share/APPLaunch/applications/btkbd.desktop` | 启动器图标 |
-| `/usr/share/APPLaunch/share/images/btkbd.png` | 图标（由 `mkicon.py` 生成） |
-
-依赖：`python3-dbus`、`python3-gi`（Raspberry Pi OS 自带）、bluez ≥ 5.5x。
-装完**重启启动器**（或重启设备）图标才出现。
-
-## 一条命令同步（`sync-pc.sh`）
+**手动**
 
 ```sh
-sh sync-pc.sh                 # 生成图标 → 装设备 → 推 PC 仓库副本 → 三处校验 md5
-sh sync-pc.sh --check         # 只比对三处 md5
-sh sync-pc.sh --device / --pc # 只做一半
-SUDO_PASS='设备密码' sh sync-pc.sh   # 设备 sudo 需要密码时
+# 在设备上（源码已同步到 ~/cpzcat）
+cd ~/cpzcat && cargo build --release
+python3 packaging/make_package.py          # 产出 cpzcat_<ver>_arm64.deb
+sudo dpkg -i cpzcat_<ver>_arm64.deb
+sudo systemctl --user restart APPLaunch.service
 ```
 
-## 用法
+安装内容：`/usr/local/bin/cpzcat`（渲染器）、`/usr/lib/cpzbtkbd/cpzbtkbd.py`（BLE 键盘）、
+`/usr/local/bin/cpzbtkbd`（启动包装）、`cpzcat.desktop` + 图标。
 
-1. 设备上点 **BT Keyboard**
-2. 手机：设置 → 蓝牙 → 点 **CPZ Keyboard** → 手机弹 6 位码，设备屏幕同时显示
-   `PAIRING code: xxxxxx` → 确认（程序自动接受，码只用于核对）
-3. 之后打开 App、手机连上即可打字
-4. **退出：`Ctrl+\`**（Ctrl+C 照常发给手机）
+## 使用
 
-配对信息（bond）由 BlueZ 保存，重启设备不用重配。
+1. 桌面点 **CPZ Cat**，猫出现；
+2. 手机：设置 → 蓝牙 → 选 **CPZ Keyboard** → 手机弹 6 位码，设备 HUD 同时显示 `PAIRING CODE`
+   → 在手机上确认（程序自动接受，码只用于核对）；
+3. 之后在手机上打字即可，猫会跟着动；
+4. 退出：**长按 `Esc` 3 秒**（或 `Alt+Esc` / `Ctrl+\`）。
 
-## 实现要点
+> 配对信息由 BlueZ 保存，重启不用重配。App 必须在前台——按键只给前台程序。
 
-- 读 **stdin**（启动器 VT 已解好 Fn 符号与方向键转义序列），字符 → HID usage 表按 US 布局
-- Report Map：标准 6 键 + 修饰键，Report ID = 1，8 字节（modifiers, 0, key1..key6）
-- 每个字符发「按下 + 10ms 抬起」两帧（无长按重复）
-- 特性：`2A4A` HID Info、`2A4B` Report Map、`2A4C` Control Point、`2A4D` Report(in/out)、
-  `2A4E` Protocol Mode、`2A22/2A32` Boot Report；全部带 `encrypt-*` 权限
-- 广播：`LocalName=CPZ Keyboard`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`
-- 日志：`/tmp/cpzbtkbd.log`（连接/订阅/每次按键），排障先看它
+### 快捷键（全部本地拦截，不会发给配对的主机）
 
-## 踩过的坑（改代码前先读）
+| 快捷键 | 功能 |
+|---|---|
+| `Alt + 1/2/3` | 切换蓝牙主机通道（空通道自动进入配对） |
+| `Alt + P` | 配对新设备（优先选空通道，不覆盖已有设备） |
+| `Alt + Backspace` | 解绑当前通道并重新开放配对 |
+| `Alt + D` | 2D / 3D 切换 |
+| `Alt + C` | 切换花色（`Shift+Alt+C` 逆序） |
+| `Alt + M` | 静音 / 恢复按键音（记忆状态） |
+| `Alt + H` | 手动切换电竞耳机（插拔 3.5 mm 仍自动联动） |
+| `Alt + Q` / `E` / `W` | 3D 视角左转 / 右转 / 回正 |
+| 长按 `Esc` 3 秒 · `Alt + Esc` · `Ctrl + \` | 退出回桌面 |
 
-1. 🔴 **`dbus-python` 没有 `PropertiesChanged`** —— HOGP 通知靠「改 Value + 发信号」，
-   必须自己声明 `@dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")`。
-   不声明 → `StartNotify` 抛 `AttributeError` → iOS 订阅后立刻退订 → 配对成功但打不了字。
-2. 🔴 **iOS 拒绝 Just Works**：agent 必须 `DisplayYesNo` + `RequestConfirmation` 自动接受，
-   `NoInputNoOutput` 直接 0x05 Authentication Failure。
-3. **`Discoverable=True` 是经典蓝牙开关**，与 LE 广播无关；开着的话 iPhone 会先配成
-   `HIBIKI` 音频设备。程序里固定 `False`，`DiscoverableTimeout`/`PairableTimeout` 设 0。
-4. **GATT 描述符必须带 `Flags` 属性**，否则 BlueZ 报 `No valid service object found`
-   （内部是 `desc_create → Failed to parse characteristic properties`）。
-5. **单实例**（flock `/tmp/cpzbtkbd.lock`）：两个实例 = 两套同 UUID 的 HID 服务，
-   iOS 订阅到旧句柄 → 收不到按键。
-6. BlueZ 句柄单调递增不复用：**App 重启后 iOS 可能还用旧缓存句柄**，重连一次手机蓝牙即可。
+## 它是怎么工作的
+
+```
+/dev/input/cardputer-zero-internal   (evdev, tca8418c 三层键位)
+        │
+        ├──► cpzbtkbd.py ── HID over GATT 通知 ──► 手机 / 平板 / PC
+        │        │
+        │        └── unix datagram (/tmp/cpzcat.keys + 状态) ──► cpzcat
+        │
+        └──► cpzcat (Rust) ── EGL/GLES2 离屏 640×340（2× 超采样）
+                                  │
+                                  └── RGB565 ──► /dev/fb0 ──► 320×170 面板
+```
+
+两个关键事实：
+
+- **CPZ 的面板没有合成器。** 原生应用自己 `mmap("/dev/fb0")`，把它当作 RGB565 帧缓冲直接写
+  （FilmBox 也是这个契约）。所以这里不开窗口，而是离屏渲染 → `glReadPixels` → RGB565 → memcpy。
+- **按键只有一份。** `cpzbtkbd.py` 从 evdev 拿到物理按键，`Alt+` 组合在本地消费掉，
+  剩下的既发 HID 报告给主机，也顺手写一条 datagram 给猫。
+
+## 性能（CM0 实测）
+
+| 项 | 数值 |
+|---|---|
+| 帧率 | 33 fps 上限（`--fps` 可调），320×170 面板约 50 Hz |
+| 渲染 | 640×340 离屏 + 2× 箱式滤波下采样（抗锯齿），VC4 GLES2 |
+| 常驻内存 | `VmRSS ≈ 28 MB` |
+| 二进制 | 773 KB（静态链接 `libEGL` / `libGLESv2`，零第三方 crate） |
+| 启动 | 设备本机 `cargo build --release` ≈ 1 分钟 |
+
+## 目录
+
+```
+cpzbtkbd.py              BLE HID (HOGP) 键盘 + 3 通道 + 快捷键拦截（Python / BlueZ D-Bus）
+cpzcat/src/main.rs       fb0、EGL/GLES2、双引擎切换、音频联动、配置持久化
+cpzcat/src/cat2d.rs      2D 引擎（弹簧脊柱、贝塞尔耳、目光、FX）
+cpzcat/src/cat3d.rs      3D 引擎（程序化网格、Fur/Eye/Solid shader）
+cpzcat/src/skin.rs       6 套花色（2D/3D 调色板、线性色彩转换）
+cpzcat/src/hud.rs        320×170 像素 HUD
+cpzcat/src/audio.rs      48 kHz 多复音键音（PipeWire / ALSA）
+cpzcat/src/hw.rs         3.5 mm 检测（EVIOCGSW）+ DesktopGuard
+packaging/               .deb 打包脚本与 256×256 图标
+deploy.ps1               Windows 一键编译 + 打包 + 部署
+screenshots/             README 用的实机渲染图（`--demo-snapshots` 生成）
+proto/                   早期的可行性探针与草图（保留作证据，不参与构建）
+docs/ble-hid-notes.md    BLE HID 层的实现要点与踩坑记录
+```
 
 ## 已知限制
 
-- 多设备是广播式通知：所有已订阅主机都会收到（没做按设备切换，优先级低）
-- 无长按重复；无 Shift+方向键这类组合
-- App 必须在前台（启动器 VT 只把按键给前台程序）
-- 不发中文：手机端用自己的输入法即可
+- 最多 3 台已配对设备；切换是断旧连新，不是同时发送
+- 无长按连发，也没有 `Shift+方向键` 这类组合
+- 不发送中文——在手机上用系统输入法
+- 猫的 2D/3D 是上游算法的移植，不是逐像素复刻；面板只有 320×170，细节有限
+- 音效需要 PipeWire 或 ALSA 之一；两者都没有时静音运行
+- 必须由 APPLaunch 启动（`Terminal=false`），否则拿不到前台键盘焦点
+
+## 安全提示
+
+`deploy.ps1` / `install.sh` 需要设备 sudo 密码，会从仓库根目录的 `.device_pass` 读取。
+该文件**已被 `.gitignore` 忽略，且从未进入 git 历史**——正常 `git clone/push` 不会带走它。
+如果你用「压缩包整目录上传」而不是 `git push`，请先确认包里没有 `.device_pass`。
+
+## 致谢与许可
+
+- **KuroCat**（[qianyiai/KuroCat](https://github.com/qianyiai/KuroCat)，MIT）——2D/3D 引擎算法、
+  美术、机械键盘音效均移植自上游，版权归 © qianyiai 及贡献者所有。
+- 本项目代码以 **MIT** 发布，详见 `LICENSE` 与 `THIRD-PARTY-NOTICES.md`。
