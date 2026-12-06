@@ -24,3 +24,9 @@ build of it, keep this notice and the upstream MIT copyright line.
 ## Others
 
 - Fonts, icons and any other assets not listed above are original to this project.
+
+---
+
+Portions of this project are derived from KuroCat (MIT), © qianyiai and
+contributors. The upstream MIT licence applies to those portions;
+this project's own code is MIT licensed as stated in LICENSE.
