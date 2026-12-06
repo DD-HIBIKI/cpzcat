@@ -17,32 +17,35 @@ if [ -z "$SUDO_PASS" ] && [ -r "$PASSFILE" ]; then
 fi
 
 echo "== copy files =="
-scp -q "$DIR/cpzbtkbd.py" "$DIR/mkicon.py" "$DEV:/tmp/"
+scp -q "$DIR/cpzbtkbd.py" "$DIR/icon-100.png" "$DEV:/tmp/"
 
 cat > /tmp/cpzbtkbd-install.sh <<'REMOTE'
 #!/bin/sh
 set -e
 mkdir -p /usr/lib/cpzbtkbd
 install -m 755 /tmp/cpzbtkbd.py /usr/lib/cpzbtkbd/cpzbtkbd.py
+if [ -x /home/pi/cpzcat/target/release/cpzcat ]; then
+    install -m 755 /home/pi/cpzcat/target/release/cpzcat /usr/local/bin/cpzcat
+fi
 printf '#!/bin/sh\nexec /usr/bin/python3 /usr/lib/cpzbtkbd/cpzbtkbd.py "$@"\n' \
     > /usr/local/bin/cpzbtkbd
 chmod 755 /usr/local/bin/cpzbtkbd
-python3 /tmp/mkicon.py >/dev/null
-install -m 644 /tmp/btkbd.png /usr/share/APPLaunch/share/images/btkbd.png
-cat > /usr/share/APPLaunch/applications/btkbd.desktop <<'EOF'
+install -m 644 /tmp/icon-100.png /usr/share/APPLaunch/share/images/cpzcat.png
+cat > /usr/share/APPLaunch/applications/cpzcat.desktop <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=BT Keyboard
-Comment=Use the Cardputer as a Bluetooth (BLE) keyboard
+Name=CPZ Cat
+Comment=KuroCat 2D animated BLE HID keyboard for Cardputer Zero
 Exec=/usr/local/bin/cpzbtkbd
-Icon=share/images/btkbd.png
+Icon=share/images/cpzcat.png
 Terminal=true
 Categories=Utility;
 StartupNotify=false
 EOF
-chmod 644 /usr/share/APPLaunch/applications/btkbd.desktop
+chmod 644 /usr/share/APPLaunch/applications/cpzcat.desktop
+rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png
 ls -l /usr/lib/cpzbtkbd/cpzbtkbd.py /usr/local/bin/cpzbtkbd \
-      /usr/share/APPLaunch/share/images/btkbd.png
+      /usr/local/bin/cpzcat /usr/share/APPLaunch/share/images/cpzcat.png
 REMOTE
 
 scp -q /tmp/cpzbtkbd-install.sh "$DEV:/tmp/cpzbtkbd-install.sh"

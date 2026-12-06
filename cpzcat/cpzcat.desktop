@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=CPZ Cat
-Comment=KuroCat's plush cat on the Cardputer Zero panel
-Exec=/home/pi/cpzcat/target/release/cpzcat --mode 3d --dir /home/pi/cpzcat/assets
-Icon=share/images/btkbd.png
+Comment=KuroCat 2D/3D animated BLE HID keyboard for Cardputer Zero
+Exec=/usr/local/bin/cpzbtkbd
+Icon=share/images/cpzcat.png
 Terminal=false
 Categories=Utility;
 StartupNotify=false

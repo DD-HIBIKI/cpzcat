@@ -12,11 +12,15 @@ Quit with Ctrl+\\  (0x1c) or Ctrl+Q (0x11).
 
 import argparse
 import fcntl
+import json
+import math
 import os
 import queue
 import select
 import signal
 import socket
+import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -41,8 +45,9 @@ def log(msg):
 
 
 # --------------------------------------------------------------- screen hook
-# Every keystroke is also announced to the on-device pet (cpzcat) over a unix
-# datagram socket. Best effort: if the pet is not running, the send is dropped.
+# Every keystroke and BT status update is announced to the on-device pet
+# (cpzcat) over a unix datagram socket. Best effort: if the pet is not running,
+# the send is dropped silently without ever affecting BLE typing.
 
 KEY_SOCK = "/tmp/cpzcat.keys"
 _key_sock = [None]
@@ -59,14 +64,72 @@ def _key_socket():
     return _key_sock[0] or None
 
 
-def notify_ui(count=1):
+def _send_ui(payload):
     s = _key_socket()
     if not s:
         return
     try:
-        s.sendto(b"k" * count, KEY_SOCK)
+        s.sendto(payload, KEY_SOCK)
     except OSError:
         pass
+
+
+def notify_ui(mods=0, usage=0):
+    if usage:
+        _send_ui(("K %02x %02x\n" % (usage & 0xff, mods & 0xff)).encode("ascii"))
+    else:
+        _send_ui(b"k")
+
+
+def notify_ui_up(usage=0):
+    if usage:
+        _send_ui(("U %02x\n" % (usage & 0xff)).encode("ascii"))
+
+
+def notify_cmd(cmd):
+    _send_ui((cmd + "\n").encode("ascii"))
+
+
+def notify_toast(text):
+    safe = (text or "").replace("\n", " ").replace("\r", " ")[:24]
+    if safe:
+        _send_ui(("T %s\n" % safe).encode("ascii", "ignore"))
+
+
+def notify_exit_hold(pct, rem_secs):
+    _send_ui(("E %d %d\n" % (int(pct), int(rem_secs))).encode("ascii"))
+
+
+def notify_slots(active_slot, slot_mask, link_mode, host):
+    safe_host = (host or "-").replace("\n", " ").replace("\r", " ")[:24]
+    msg = "D %d %d %s %s\n" % (int(active_slot), int(slot_mask), link_mode, safe_host)
+    _send_ui(msg.encode("ascii", "ignore"))
+
+
+def notify_status(connected, notify, sent, passkey, host):
+    pk = ("%06d" % passkey) if passkey is not None else "-"
+    safe_host = (host or "-").replace("\n", " ").replace("\r", " ")[:32]
+    msg = "S %d %d %d %s %s\n" % (
+        1 if connected else 0,
+        1 if notify else 0,
+        int(sent),
+        pk,
+        safe_host,
+    )
+    _send_ui(msg.encode("utf-8", "ignore"))
+
+
+def _find_cpzcat():
+    cands = (
+        "/usr/local/bin/cpzcat",
+        "/home/pi/cpzcat/target/release/cpzcat",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "cpzcat", "target", "release", "cpzcat"),
+    )
+    for p in cands:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
 
 BLUEZ = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
@@ -80,6 +143,7 @@ AGENT_PATH = APP_PATH + "/agent"
 # ---------------------------------------------------------------- HID report
 
 MOD_LCTRL, MOD_LSHIFT, MOD_LALT, MOD_LMETA = 0x01, 0x02, 0x04, 0x08
+MOD_RCTRL, MOD_RSHIFT, MOD_RALT, MOD_RMETA = 0x10, 0x20, 0x40, 0x80
 
 REPORT_MAP = bytes([
     0x05, 0x01,        # Usage Page (Generic Desktop)
@@ -165,6 +229,238 @@ def char_to_key(ch):
     o = ord(ch)
     if 0x01 <= o <= 0x1A:            # Ctrl+letter
         return (MOD_LCTRL, 0x04 + o - 1)
+    return None
+
+
+# --------------------------------------------------------- Linux evdev input
+# Direct hardware keyboard reading (Cardputer Zero tca8418c 3-layer matrix:
+# base + SYM layer per /usr/share/keymaps/tca8418_keypad_m5stack_keymap.map +
+# FN layer). Reading evdev directly fixes Alt+<key> hotkeys (which APPLaunch's
+# embedded Terminal=true PTY swallows) and provides genuine key-up events for
+# mechanical switch release audio.
+
+EV_KEY = 0x01
+_EV_STRUCT = struct.Struct("llHHi")
+
+_EVDEV_MODS = {
+    29: MOD_LCTRL,   # KEY_LEFTCTRL
+    42: MOD_LSHIFT,  # KEY_LEFTSHIFT
+    56: MOD_LALT,    # KEY_LEFTALT
+    125: MOD_LMETA,  # KEY_LEFTMETA
+    97: MOD_RCTRL,   # KEY_RIGHTCTRL
+    54: MOD_RSHIFT,  # KEY_RIGHTSHIFT
+    100: MOD_RALT,   # KEY_RIGHTALT
+    126: MOD_RMETA,  # KEY_RIGHTMETA
+}
+
+# Hardware layer toggles & system media/backlight keys (never sent as HID keys)
+_EVDEV_IGNORE = frozenset({
+    383,  # KEY_FN  (CPZ SYM layer toggle)
+    389,  # KEY_DVD (CPZ FN layer toggle)
+    113, 114, 115,  # MUTE / VOLDOWN / VOLUP
+    138,            # HELP
+    163, 164, 165,  # NEXT / PLAYPAUSE / PREV
+    224, 225,       # BRIGHTNESSDOWN / BRIGHTNESSUP
+})
+
+_EVDEV_BASE = {
+    1: K_ESC,
+    2: 0x1E, 3: 0x1F, 4: 0x20, 5: 0x21, 6: 0x22,
+    7: 0x23, 8: 0x24, 9: 0x25, 10: 0x26, 11: 0x27,
+    14: K_BACKSPACE,
+    15: K_TAB,
+    16: 0x14, 17: 0x1A, 18: 0x08, 19: 0x15, 20: 0x17,  # Q W E R T
+    21: 0x1C, 22: 0x18, 23: 0x0C, 24: 0x12, 25: 0x13,  # Y U I O P
+    28: K_ENTER,
+    30: 0x04, 31: 0x16, 32: 0x07, 33: 0x09, 34: 0x0A,  # A S D F G
+    35: 0x0B, 36: 0x0D, 37: 0x0E, 38: 0x0F,            # H J K L
+    44: 0x1D, 45: 0x1B, 46: 0x06, 47: 0x19, 48: 0x05,  # Z X C V B
+    49: 0x11, 50: 0x10,                                # N M
+    57: K_SPACE,
+    58: K_CAPS,
+    59: 0x3A, 60: 0x3B, 61: 0x3C, 62: 0x3D, 63: 0x3E,  # F1..F5
+    64: 0x3F, 65: 0x40, 66: 0x41, 67: 0x42, 68: 0x43,  # F6..F10
+    87: 0x44, 88: 0x45,                                # F11..F12
+    99: 0x46,                                          # SYSRQ
+    102: K_HOME, 103: K_UP, 104: K_PGUP,
+    105: K_LEFT, 106: K_RIGHT,
+    107: K_END, 108: K_DOWN, 109: K_PGDN,
+    110: K_INSERT, 111: K_DELETE,
+}
+
+# Exact Cardputer Zero tca8418_keypad_m5stack SYM layer (keymap1) -> (shift_mod, hid_usage)
+_EVDEV_CPZ_SYM = {
+    26: (MOD_LSHIFT, 0x1E),  # !
+    27: (MOD_LSHIFT, 0x1F),  # @
+    39: (MOD_LSHIFT, 0x20),  # #
+    40: (MOD_LSHIFT, 0x21),  # $
+    41: (MOD_LSHIFT, 0x22),  # %
+    43: (MOD_LSHIFT, 0x23),  # ^
+    51: (MOD_LSHIFT, 0x24),  # &
+    52: (MOD_LSHIFT, 0x25),  # *
+    53: (MOD_LSHIFT, 0x26),  # (
+    94: (MOD_LSHIFT, 0x27),  # )
+    55: (MOD_LSHIFT, 0x35),  # ~
+    69: (0, 0x35),           # `
+    70: (MOD_LSHIFT, 0x2D),  # _
+    71: (0, 0x2D),           # -
+    72: (MOD_LSHIFT, 0x2E),  # +
+    73: (0, 0x2E),           # =
+    74: (0, 0x2F),           # [
+    75: (0, 0x30),           # ]
+    76: (MOD_LSHIFT, 0x2F),  # {
+    77: (MOD_LSHIFT, 0x30),  # }
+    78: (MOD_LSHIFT, 0x2E),  # + (fallback)
+    79: (0, 0x33),           # ;
+    80: (MOD_LSHIFT, 0x33),  # :
+    81: (0, 0x34),           # '
+    82: (MOD_LSHIFT, 0x34),  # "
+    83: (MOD_LSHIFT, 0x36),  # <
+    85: (MOD_LSHIFT, 0x37),  # >
+    86: (0, 0x31),           # \
+    89: (MOD_LSHIFT, 0x31),  # |
+    90: (0, 0x36),           # ,
+    91: (0, 0x37),           # .
+    92: (0, 0x38),           # /
+    93: (MOD_LSHIFT, 0x38),  # ?
+}
+
+# Standard PC keyboard punctuation (used if an external USB keyboard is selected)
+_EVDEV_STD_PUNCT = {
+    12: 0x2D, 13: 0x2E, 26: 0x2F, 27: 0x30,
+    39: 0x33, 40: 0x34, 41: 0x35, 43: 0x31,
+    51: 0x36, 52: 0x37, 53: 0x38,
+}
+
+# Local CPZ Cat hotkeys triggered by Alt+<key> in evdev mode (never sent to BLE host).
+# Tuple: (cmd_string, allow_repeat)
+_EVDEV_ALT_HOTKEYS = {
+    32: ("M toggle", False),  # Alt+D: 2D <-> 3D
+    46: ("C next", False),    # Alt+C: cycle cat coat (Shift+Alt+C -> C prev)
+    35: ("H toggle", False),  # Alt+H: toggle headset
+    50: ("A toggle", False),  # Alt+M: mute / unmute typing sound
+    16: ("O left", True),     # Alt+Q: orbit 3D camera left
+    18: ("O right", True),    # Alt+E: orbit 3D camera right
+    17: ("O reset", False),   # Alt+W: reset 3D camera front
+}
+
+# Local BLE multi-device slot hotkeys triggered by Alt+<key> in evdev mode.
+_EVDEV_ALT_SLOT_KEYS = {
+    2: 1,   # Alt+1 -> Device Slot 1
+    3: 2,   # Alt+2 -> Device Slot 2
+    4: 3,   # Alt+3 -> Device Slot 3
+}
+_EVDEV_ALT_PAIR_KEY = 25      # Alt+P -> Pair new device into active slot
+_EVDEV_ALT_FORGET_KEY = 14    # Alt+Backspace -> Forget/clear active slot
+
+HOSTS_CONF_PATH = os.path.expanduser("~/.config/cpzbtkbd_hosts.json")
+NUM_SLOTS = 3
+ESC_HOLD_SHOW_S = 0.28
+ESC_HOLD_EXIT_S = 3.0
+
+
+def _ascii_host_label(name, addr="", slot=1):
+    """Extract a clean ASCII label for the 5x7 HUD font, falling back to DEV N (XX:XX)."""
+    raw = (name or "").strip()
+    cleaned = "".join(ch for ch in raw if 32 <= ord(ch) <= 126).strip()
+    alnum = sum(1 for ch in cleaned if ch.isalnum())
+    if alnum >= 2:
+        return cleaned[:16]
+    tail = (addr or "").replace("_", ":")[-5:]
+    if tail:
+        return ("DEV %d %s" % (slot, tail))[:16]
+    return "DEV %d" % slot
+
+
+def _evdev_name(path):
+    try:
+        real = os.path.realpath(path)
+        ev = os.path.basename(real)
+        with open("/sys/class/input/%s/device/name" % ev, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _evdev_has_keys(fd, required_codes):
+    # EVIOCGBIT(EV_KEY=1, len=96) = _IOC(READ=2, 'E'=0x45, 0x21, 96)
+    try:
+        kbuf = bytearray(96)
+        fcntl.ioctl(fd, 0x80004521 | (96 << 16), kbuf)
+        for code in required_codes:
+            if not (kbuf[code // 8] & (1 << (code % 8))):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def open_evdev_keyboard(explicit_path=None):
+    """Open Cardputer Zero internal keyboard (or explicit evdev path).
+
+    Does NOT call EVIOCGRAB so APPLaunch's emergency return shortcut, system
+    volume/brightness controls, and cz-battery-saver idle detection keep working.
+    Returns (fd, path, name, is_tca8418) or (None, None, None, False).
+    """
+    candidates = []
+    if explicit_path:
+        candidates.append((0, explicit_path, _evdev_name(explicit_path)))
+    else:
+        cpz_link = "/dev/input/cardputer-zero-internal"
+        if os.path.exists(cpz_link):
+            candidates.append((0, cpz_link, _evdev_name(cpz_link) or "tca8418c"))
+        try:
+            for ent in sorted(os.listdir("/dev/input")):
+                if not ent.startswith("event"):
+                    continue
+                p = "/dev/input/" + ent
+                name = _evdev_name(p)
+                low = name.lower()
+                rank = 1 if ("tca8418" in low or "cardputer" in low) else 2
+                candidates.append((rank, p, name))
+        except OSError:
+            pass
+
+    seen_real = set()
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    for _rank, path, name in candidates:
+        real = os.path.realpath(path)
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        if not explicit_path and not _evdev_has_keys(fd, (1, 28)):
+            os.close(fd)
+            continue
+        # Drain any stale events queued prior to launch (e.g. Enter that launched the app)
+        try:
+            while os.read(fd, _EV_STRUCT.size * 64):
+                pass
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+        low = name.lower()
+        is_tca = ("tca8418" in low) or ("cardputer" in low) or (path == "/dev/input/cardputer-zero-internal")
+        return fd, path, name, is_tca
+    return None, None, None, False
+
+
+def evdev_to_hid(code, held_mods, is_tca8418):
+    """Map Linux evdev keycode + held modifier bitmask -> (hid_mods, hid_usage) or None."""
+    if code in _EVDEV_IGNORE or code in _EVDEV_MODS:
+        return None
+    if is_tca8418 and code in _EVDEV_CPZ_SYM:
+        sym_shift, usage = _EVDEV_CPZ_SYM[code]
+        mods = (held_mods & ~(MOD_LSHIFT | MOD_RSHIFT)) | sym_shift
+        return (mods, usage)
+    if code in _EVDEV_BASE:
+        return (held_mods, _EVDEV_BASE[code])
+    if (not is_tca8418) and code in _EVDEV_STD_PUNCT:
+        return (held_mods, _EVDEV_STD_PUNCT[code])
     return None
 
 
@@ -378,11 +674,19 @@ _RERENDER = [lambda: None]
 def show_passkey(code):
     """Pairing code from the phone, shown on screen for reference."""
     _PASSKEY["code"] = code
+    _RERENDER[0]()
     if not _QUIET[0]:
         ui("\x1b[2J\x1b[H \x1b[1;37m PAIRING\x1b[0m\r\n\r\n"
            " code: \x1b[1;37m%06d\x1b[0m\r\n\r\n"
            " confirm it on the phone\r\n" % code)
-        GLib.timeout_add(9000, lambda: (_RERENDER[0](), False)[1])
+
+    def _clear_passkey():
+        if _PASSKEY["code"] == code:
+            _PASSKEY["code"] = None
+        _RERENDER[0]()
+        return False
+
+    GLib.timeout_add(9000, _clear_passkey)
 
 
 _QUIET = [False]
@@ -454,6 +758,15 @@ class BtKeyboard(object):
         self.sent = 0
         self.last = []
         self.connected = []
+        self.connected_paths = {}   # dbus device path -> raw name
+        self.known_devices = {}     # dbus device path -> {addr, name, paired, connected}
+        self.slots = {i: None for i in range(1, NUM_SLOTS + 1)}
+        self.active_slot = 1
+        self.pair_mode = False
+        self.adv_registered = False
+        self.temp_blocked = set()   # device paths WE temporarily blocked while switching/pairing
+        self._settle_timer = None
+        self._watched_paths = set()
         self.lock = threading.Lock()
         self.q = queue.Queue()
         self.leds = 0
@@ -505,16 +818,17 @@ class BtKeyboard(object):
 
         adapter = self.bus.get_object(BLUEZ, ADAPTER)
         self.adapter = dbus.Interface(adapter, "org.freedesktop.DBus.Properties")
+        self.adapter_iface = dbus.Interface(adapter, "org.bluez.Adapter1")
         self.gatt_mgr = dbus.Interface(adapter, "org.bluez.GattManager1")
         self.adv_mgr = dbus.Interface(adapter, "org.bluez.LEAdvertisingManager1")
 
         self._register_agent()
         self._power_on()
         self._register_gatt()
-        self._register_adv()
         self._watch_devices()
+        self._init_slots()
         _RERENDER[0] = self._render
-        log("started name=%r adv=%s" % (self.name, APP_PATH))
+        log("started name=%r adv=%s active_slot=%d" % (self.name, APP_PATH, self.active_slot))
 
     # -- helpers ---------------------------------------------------------
     def _add_char(self, svc, uuid, flags, value=b"", descriptors=(),
@@ -575,6 +889,8 @@ class BtKeyboard(object):
             raise RuntimeError("RegisterApplication failed: " + done["err"])
 
     def _register_adv(self):
+        if self.adv_registered:
+            return
         loop = GLib.MainLoop()
         done = {}
 
@@ -591,13 +907,379 @@ class BtKeyboard(object):
         GLib.timeout_add(5000, loop.quit)
         loop.run()
         if "err" in done:
-            raise RuntimeError("RegisterAdvertisement failed: " + done["err"])
+            if "AlreadyExists" in done["err"]:
+                self.adv_registered = True
+                return
+            log("RegisterAdvertisement failed: " + done["err"])
+            return
+        self.adv_registered = True
+        log("LE advertising ON")
+
+    def _ensure_adv(self, on):
+        """Register or unregister LE advertisement asynchronously inside the main loop."""
+        if on:
+            if self.adv_registered:
+                return
+            self.adv_registered = True
+
+            def _ok():
+                log("LE advertising ON")
+
+            def _err(e):
+                if "AlreadyExists" not in str(e):
+                    self.adv_registered = False
+                    log("RegisterAdvertisement err: %s" % e)
+
+            try:
+                self.adv_mgr.RegisterAdvertisement(
+                    dbus.ObjectPath(ADV_PATH), {}, reply_handler=_ok, error_handler=_err)
+            except Exception as e:
+                self.adv_registered = False
+                log("RegisterAdvertisement exc: %s" % e)
+        else:
+            if not self.adv_registered:
+                return
+            self.adv_registered = False
+
+            def _ok():
+                log("LE advertising OFF")
+
+            def _err(e):
+                log("UnregisterAdvertisement err: %s" % e)
+
+            try:
+                self.adv_mgr.UnregisterAdvertisement(
+                    dbus.ObjectPath(ADV_PATH), reply_handler=_ok, error_handler=_err)
+            except Exception as e:
+                log("UnregisterAdvertisement exc: %s" % e)
+
+    # -- multi-device slot persistence & BlueZ helpers -------------------
+    def _load_slots_file(self):
+        try:
+            with open(HOSTS_CONF_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            act = int(data.get("active", 1))
+            if 1 <= act <= NUM_SLOTS:
+                self.active_slot = act
+            raw_slots = data.get("slots", {})
+            for i in range(1, NUM_SLOTS + 1):
+                entry = raw_slots.get(str(i))
+                if isinstance(entry, dict) and entry.get("path"):
+                    self.slots[i] = {
+                        "path": str(entry["path"]),
+                        "addr": str(entry.get("addr", "")),
+                        "name": str(entry.get("name", "")),
+                    }
+        except Exception:
+            pass
+
+    def _save_slots_file(self):
+        try:
+            os.makedirs(os.path.dirname(HOSTS_CONF_PATH), exist_ok=True)
+            payload = {
+                "active": self.active_slot,
+                "slots": {str(i): self.slots[i] for i in range(1, NUM_SLOTS + 1)},
+            }
+            with open(HOSTS_CONF_PATH, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            log("save slots failed: %s" % e)
+
+    def _set_dev_prop(self, path, prop, val):
+        try:
+            props = dbus.Interface(
+                self.bus.get_object(BLUEZ, path), "org.freedesktop.DBus.Properties")
+            props.Set("org.bluez.Device1", prop, val)
+            return True
+        except Exception as e:
+            log("set %s.%s=%r failed: %s" % (path, prop, val, e))
+            return False
+
+    def _dev_disconnect_async(self, path):
+        try:
+            dev = dbus.Interface(self.bus.get_object(BLUEZ, path), "org.bluez.Device1")
+            dev.Disconnect(
+                reply_handler=lambda: log("disconnected %s" % path),
+                error_handler=lambda e: None,
+            )
+        except Exception:
+            pass
+
+    def _block_temp(self, path):
+        if self._set_dev_prop(path, "Blocked", dbus.Boolean(True)):
+            self.temp_blocked.add(path)
+
+    def _unblock_temp(self, path):
+        self._set_dev_prop(path, "Blocked", dbus.Boolean(False))
+        self.temp_blocked.discard(path)
+
+    def _unblock_all_temp(self):
+        for p in list(self.temp_blocked):
+            self._set_dev_prop(p, "Blocked", dbus.Boolean(False))
+        self.temp_blocked.clear()
+
+    def _cancel_settle_timer(self):
+        if self._settle_timer is not None:
+            try:
+                GLib.source_remove(self._settle_timer)
+            except Exception:
+                pass
+            self._settle_timer = None
+
+    def _schedule_adv_settle(self, delay_ms=1000):
+        self._cancel_settle_timer()
+
+        def _do_settle():
+            self._settle_timer = None
+            target = self.slots.get(self.active_slot)
+            if self.pair_mode or not target:
+                return False
+            tpath = target["path"]
+            # CRITICAL: ONLY stop LE advertising once HID StartNotify (self._notify) has
+            # actually fired! On dual-mode phones (iPhone/Android), Device1.Connected can
+            # turn True on Classic BR/EDR Audio long before BLE HOGP subscribes to 0x1812.
+            if tpath in self.connected_paths and self._notify:
+                self._ensure_adv(False)
+                self._unblock_all_temp()
+                self._render()
+            return False
+
+        self._settle_timer = GLib.timeout_add(delay_ms, _do_settle)
+
+    def _find_slot_by_path(self, path):
+        for i in range(1, NUM_SLOTS + 1):
+            if self.slots[i] and self.slots[i]["path"] == path:
+                return i
+        return None
+
+    def _slot_mask(self):
+        mask = 0
+        for i in range(1, NUM_SLOTS + 1):
+            if self.slots[i]:
+                mask |= (1 << (i - 1))
+        return mask
+
+    def _init_slots(self):
+        self._load_slots_file()
+
+        # Prune stale slots no longer known to BlueZ (or unpaired)
+        for i in range(1, NUM_SLOTS + 1):
+            entry = self.slots[i]
+            if not entry:
+                continue
+            info = self.known_devices.get(entry["path"])
+            if not info or not info.get("paired"):
+                self.slots[i] = None
+            else:
+                entry["name"] = info["name"]
+                entry["addr"] = info["addr"]
+                # Self-heal any Blocked=True leftover from an unexpected power loss
+                if info.get("blocked"):
+                    self._set_dev_prop(entry["path"], "Blocked", dbus.Boolean(False))
+                if not info.get("trusted"):
+                    self._set_dev_prop(entry["path"], "Trusted", dbus.Boolean(True))
+
+        # Auto-assign any existing paired BlueZ devices into free slots
+        for path, info in sorted(self.known_devices.items()):
+            if not info.get("paired"):
+                continue
+            if self._find_slot_by_path(path) is not None:
+                continue
+            for i in range(1, NUM_SLOTS + 1):
+                if self.slots[i] is None:
+                    self.slots[i] = {
+                        "path": path,
+                        "addr": info["addr"],
+                        "name": info["name"],
+                    }
+                    self._set_dev_prop(path, "Trusted", dbus.Boolean(True))
+                    break
+
+        # If a device is already connected at startup, prefer its slot so we never drop it!
+        connected_now = list(self.connected_paths.keys())
+        if connected_now:
+            first_path = connected_now[0]
+            s = self._find_slot_by_path(first_path)
+            if s is not None:
+                self.active_slot = s
+            else:
+                for i in range(1, NUM_SLOTS + 1):
+                    if self.slots[i] is None:
+                        info = self.known_devices.get(first_path, {})
+                        self.slots[i] = {
+                            "path": first_path,
+                            "addr": info.get("addr", ""),
+                            "name": info.get("name", self.connected_paths[first_path]),
+                        }
+                        self.active_slot = i
+                        break
+            self.pair_mode = False
+            self._save_slots_file()
+            # Keep BLE clean: disconnect any extra simultaneously connected peer.
+            for p in connected_now[1:]:
+                self._dev_disconnect_async(p)
+            # ALWAYS keep LE advertising ON at startup until HID StartNotify fires!
+            # If the phone was already linked over Classic Audio/stale GATT before launch
+            # and still hasn't called StartNotify within 2.5s, bounce that stale link once
+            # so iOS/Android reconnects cleanly onto our newly registered BLE HID 0x1812.
+            self._register_adv()
+
+            def _bounce_stale_link():
+                if not self._notify and first_path in self.connected_paths and not self.pair_mode:
+                    log("bouncing stale non-HID link %s so host resubscribes on BLE HID" % first_path)
+                    self._ensure_adv(True)
+                    self._dev_disconnect_async(first_path)
+                return False
+
+            GLib.timeout_add(2500, _bounce_stale_link)
+            return
+
+        self._save_slots_file()
+        target = self.slots.get(self.active_slot)
+        if target:
+            self.pair_mode = False
+            for i in range(1, NUM_SLOTS + 1):
+                if i != self.active_slot and self.slots[i]:
+                    self._block_temp(self.slots[i]["path"])
+            self._unblock_temp(target["path"])
+            # NEVER call Device1.Connect() on dual-mode phones: BlueZ dials Classic
+            # BR/EDR Audio (A2DP/HFP) instead of BLE HOGP! Always advertise 0x1812
+            # and let the Central (phone/Mac/PC) initiate the BLE HID connection.
+            self._register_adv()
+        else:
+            self.pair_mode = True
+            for i in range(1, NUM_SLOTS + 1):
+                if self.slots[i]:
+                    self._block_temp(self.slots[i]["path"])
+            self._register_adv()
+
+    def switch_slot(self, slot):
+        """Switch active BLE keyboard host to slot 1..3 (Alt+1 / Alt+2 / Alt+3)."""
+        if slot < 1 or slot > NUM_SLOTS:
+            return
+        self._cancel_settle_timer()
+        _PASSKEY["code"] = None
+        self.active_slot = slot
+        target = self.slots.get(slot)
+        log("switch_slot -> %d target=%r" % (slot, target))
+
+        if not target:
+            self.enter_pair_mode(slot=slot, clear_slot=False)
+            return
+
+        self.pair_mode = False
+        self._save_slots_file()
+        tpath = target["path"]
+        disp = _ascii_host_label(target.get("name"), target.get("addr"), slot)
+
+        # Temporarily block & disconnect all OTHER paired/connected peers so they cannot hijack
+        other_paths = set()
+        for i in range(1, NUM_SLOTS + 1):
+            if i != slot and self.slots[i]:
+                other_paths.add(self.slots[i]["path"])
+        for p in list(self.connected_paths.keys()):
+            if p != tpath:
+                other_paths.add(p)
+        for p in other_paths:
+            self._block_temp(p)
+            self._dev_disconnect_async(p)
+
+        self._unblock_temp(tpath)
+        self._set_dev_prop(tpath, "Trusted", dbus.Boolean(True))
+
+        if tpath in self.connected_paths and self._notify:
+            notify_toast("SLOT %d: %s" % (slot, disp[:12]))
+            self._schedule_adv_settle(800)
+        else:
+            # If the target is linked without HID StartNotify (e.g. stale Classic Audio link),
+            # bounce its connection once so the host reconnects cleanly on BLE HOGP 0x1812.
+            if tpath in self.connected_paths and not self._notify:
+                self._dev_disconnect_async(tpath)
+            self._ensure_adv(True)
+            notify_toast("SLOT %d: %s" % (slot, disp[:12]))
+        self._render()
+
+    def enter_pair_mode(self, slot=None, clear_slot=False, smart_empty=False):
+        """Enter pairing mode on `slot` (Alt+P or selecting an empty slot).
+
+        When `smart_empty=True` (Alt+P), if the current slot already has a paired
+        host and another slot is empty, automatically target the first empty slot
+        so pairing a 2nd/3rd device never accidentally overwrites Slot 1.
+        """
+        if slot is None:
+            slot = self.active_slot
+            if smart_empty and self.slots.get(slot) is not None:
+                for i in range(1, NUM_SLOTS + 1):
+                    if self.slots[i] is None:
+                        slot = i
+                        break
+                else:
+                    clear_slot = True
+        self._cancel_settle_timer()
+        _PASSKEY["code"] = None
+        self.active_slot = slot
+        self.pair_mode = True
+
+        # Temporarily block & disconnect ALL currently known paired/connected hosts so a
+        # previously bonded phone doesn't immediately steal the advertisement!
+        all_paths = set(self.connected_paths.keys())
+        for i in range(1, NUM_SLOTS + 1):
+            if self.slots[i]:
+                all_paths.add(self.slots[i]["path"])
+        if clear_slot:
+            self.slots[slot] = None
+        self._save_slots_file()
+
+        for p in all_paths:
+            self._block_temp(p)
+            self._dev_disconnect_async(p)
+
+        try:
+            self.adapter.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+        except Exception:
+            pass
+        self._ensure_adv(True)
+        notify_toast("PAIR SLOT %d..." % slot)
+        log("enter_pair_mode slot=%d blocked=%d" % (slot, len(all_paths)))
+        self._render()
+
+    def forget_active_slot(self):
+        """Clear & unpair the currently selected slot (Alt+Backspace) and open it for pairing."""
+        slot = self.active_slot
+        entry = self.slots.get(slot)
+        self._cancel_settle_timer()
+        if entry:
+            path = entry["path"]
+            self._unblock_temp(path)
+            self._dev_disconnect_async(path)
+            try:
+                self.adapter_iface.RemoveDevice(dbus.ObjectPath(path))
+                log("removed BlueZ device %s from slot %d" % (path, slot))
+            except Exception as e:
+                log("RemoveDevice %s failed: %s" % (path, e))
+            self.slots[slot] = None
+            self.known_devices.pop(path, None)
+            self.connected_paths.pop(path, None)
+        self.enter_pair_mode(slot=slot, clear_slot=True)
+        notify_toast("SLOT %d CLEARED" % slot)
+
+    def cleanup_slots(self):
+        """Guaranteed shutdown cleanup: stop LE adv and restore Blocked=False on all peers."""
+        self._cancel_settle_timer()
+        self._unblock_all_temp()
+        if self.adv_registered:
+            self.adv_registered = False
+            try:
+                self.adv_mgr.UnregisterAdvertisement(dbus.ObjectPath(ADV_PATH))
+            except Exception:
+                pass
 
     # -- device tracking -------------------------------------------------
     def _watch_devices(self):
         om = dbus.Interface(self.bus.get_object(BLUEZ, "/"),
                             "org.freedesktop.DBus.ObjectManager")
         om.connect_to_signal("InterfacesAdded", self._dev_added)
+        om.connect_to_signal("InterfacesRemoved", self._dev_removed)
         try:
             objs = om.GetManagedObjects()
         except Exception:
@@ -606,32 +1288,80 @@ class BtKeyboard(object):
             if "org.bluez.Device1" in ifaces:
                 self._dev_added(path, ifaces)
 
+    def _dev_removed(self, path, interfaces):
+        p = str(path)
+        if "org.bluez.Device1" in interfaces:
+            self._watched_paths.discard(p)
+            self.known_devices.pop(p, None)
+            if p in self.connected_paths:
+                self._mark(self.connected_paths[p], p, False)
+
     def _dev_added(self, path, ifaces):
         dev = ifaces.get("org.bluez.Device1")
         if not dev:
             return
-        name = str(dev.get("Alias") or dev.get("Name") or dev.get("Address"))
-        try:
-            props = dbus.Interface(
-                self.bus.get_object(BLUEZ, path), "org.freedesktop.DBus.Properties")
-            props.connect_to_signal("PropertiesChanged", self._dev_changed)
-        except Exception:
-            return
+        p = str(path)
+        addr = str(dev.get("Address") or "")
+        name = str(dev.get("Alias") or dev.get("Name") or addr)
+        self.known_devices[p] = {
+            "addr": addr,
+            "name": name,
+            "paired": bool(dev.get("Paired")),
+            "trusted": bool(dev.get("Trusted")),
+            "blocked": bool(dev.get("Blocked")),
+            "connected": bool(dev.get("Connected")),
+        }
+        if p not in self._watched_paths:
+            try:
+                props = dbus.Interface(
+                    self.bus.get_object(BLUEZ, p), "org.freedesktop.DBus.Properties")
+                props.connect_to_signal("PropertiesChanged", self._dev_changed, path_keyword="path")
+                self._watched_paths.add(p)
+            except Exception:
+                return
         if dev.get("Connected"):
-            self._mark(name, path, True)
+            self._mark(name, p, True)
 
     def _dev_changed(self, iface, changed, invalidated, path=None):
-        if iface != "org.bluez.Device1":
+        if iface != "org.bluez.Device1" or not path:
             return
-        path = path or self._sender_path()
-        name = self._dev_name(path)
-        if "Connected" in changed:
-            self._mark(name, path, bool(changed["Connected"]))
-        elif "Name" in changed or "Alias" in changed:
-            self._render()
+        p = str(path)
+        info = self.known_devices.setdefault(p, {
+            "addr": "", "name": "", "paired": False, "trusted": False,
+            "blocked": False, "connected": False,
+        })
+        if "Alias" in changed:
+            info["name"] = str(changed["Alias"])
+        elif "Name" in changed and not info["name"]:
+            info["name"] = str(changed["Name"])
+        if "Address" in changed:
+            info["addr"] = str(changed["Address"])
+        if "Paired" in changed:
+            info["paired"] = bool(changed["Paired"])
+        if "Trusted" in changed:
+            info["trusted"] = bool(changed["Trusted"])
+        if "Blocked" in changed:
+            info["blocked"] = bool(changed["Blocked"])
 
-    def _sender_path(self):
-        return self._cur_sender
+        # Refresh slot display name if this device is stored in a slot
+        slot = self._find_slot_by_path(p)
+        if slot is not None and info["name"] and self.slots[slot]["name"] != info["name"]:
+            self.slots[slot]["name"] = info["name"]
+            self._save_slots_file()
+
+        name = info["name"] or self._dev_name(p)
+        if "Connected" in changed:
+            info["connected"] = bool(changed["Connected"])
+            self._mark(name, p, info["connected"])
+        elif "Paired" in changed and info["paired"] and info["connected"]:
+            self._on_target_paired_connected(p, info)
+            self._render()
+        elif "Name" in changed or "Alias" in changed:
+            if p in self.connected_paths:
+                self.connected_paths[p] = name
+                with self.lock:
+                    self.connected = list(self.connected_paths.values())
+            self._render()
 
     def _dev_name(self, path):
         try:
@@ -642,24 +1372,92 @@ class BtKeyboard(object):
         except Exception:
             return str(path).split("/")[-1].replace("_", ":")
 
-    # Signals from PropertiesChanged carry the object path as sender path.
-    _cur_sender = ""
+    def _on_target_paired_connected(self, path, info):
+        is_ready = bool(info.get("paired")) or self._notify
+        if self.pair_mode and path not in self.temp_blocked:
+            if not is_ready:
+                # Still completing initial BLE pairing / numeric comparison — wait for Paired=True
+                return
+            # Remove from any old slot first if the same host re-paired
+            old_slot = self._find_slot_by_path(path)
+            if old_slot is not None and old_slot != self.active_slot:
+                self.slots[old_slot] = None
+            self.slots[self.active_slot] = {
+                "path": path,
+                "addr": info.get("addr", ""),
+                "name": info.get("name", "") or self._dev_name(path),
+            }
+            self.pair_mode = False
+            self._set_dev_prop(path, "Trusted", dbus.Boolean(True))
+            self._save_slots_file()
+            disp = _ascii_host_label(self.slots[self.active_slot]["name"],
+                                     self.slots[self.active_slot]["addr"], self.active_slot)
+            notify_toast("S%d PAIRED: %s" % (self.active_slot, disp[:9]))
+            log("bound paired host %s -> slot %d" % (path, self.active_slot))
+        target = self.slots.get(self.active_slot)
+        if target and target["path"] == path and self._notify:
+            self._schedule_adv_settle(1000)
 
     def _mark(self, name, path, on):
         log("device %s %s (%s)" % (name, "connected" if on else "disconnected", path))
-        with self.lock:
-            if on:
-                if name not in self.connected:
-                    self.connected.append(name)
+        info = self.known_devices.get(path, {"addr": "", "name": name, "paired": False})
+        if on:
+            # Enforce single active slot! Reject unexpected peers if we are targeting a specific slot.
+            target = self.slots.get(self.active_slot)
+            if self.pair_mode:
+                if path in self.temp_blocked:
+                    log("ignoring/disconnecting temporarily blocked peer %s during pair mode" % path)
+                    self._dev_disconnect_async(path)
+                    return
+                self.connected_paths[path] = name
+                self._on_target_paired_connected(path, info)
             else:
-                if name in self.connected:
-                    self.connected.remove(name)
+                if target and target["path"] != path:
+                    log("disconnecting non-target peer %s (active slot %d is %s)" % (
+                        path, self.active_slot, target["path"]))
+                    self._dev_disconnect_async(path)
+                    return
+                self.connected_paths[path] = name
+                if target is None:
+                    self._on_target_paired_connected(path, info)
+                else:
+                    self._set_dev_prop(path, "Trusted", dbus.Boolean(True))
+                    if self._notify:
+                        self._schedule_adv_settle(1000)
+        else:
+            self.connected_paths.pop(path, None)
+            target = self.slots.get(self.active_slot)
+            if target and target["path"] == path and not self.pair_mode:
+                # Active target disconnected: re-enable advertising (keeping others blocked)
+                # so the active target can seamlessly auto-reconnect.
+                self._cancel_settle_timer()
+                for i in range(1, NUM_SLOTS + 1):
+                    if i != self.active_slot and self.slots[i]:
+                        self._block_temp(self.slots[i]["path"])
+                self._ensure_adv(True)
+
+        with self.lock:
+            self.connected = list(self.connected_paths.values())
         self._render()
 
     # -- report callbacks ------------------------------------------------
     def _set_notify(self, on):
         self._notify = on
         log("StartNotify" if on else "StopNotify")
+        if on:
+            if self.pair_mode:
+                for p in list(self.connected_paths.keys()):
+                    if p not in self.temp_blocked:
+                        info = self.known_devices.get(p, {"addr": "", "name": self.connected_paths[p], "paired": True})
+                        self._on_target_paired_connected(p, info)
+                        break
+            target = self.slots.get(self.active_slot)
+            if target and target["path"] in self.connected_paths:
+                self._schedule_adv_settle(1000)
+        else:
+            # HID notifications stopped -> keep LE advertising ON so target host can resubscribe
+            self._cancel_settle_timer()
+            self._ensure_adv(True)
         self._render()
 
     def _on_led(self, data):
@@ -681,7 +1479,7 @@ class BtKeyboard(object):
 
     def key(self, mods, usage):
         self.q.put((mods, usage))
-        notify_ui()
+        notify_ui(mods, usage)
 
     def _sender_loop(self):
         while True:
@@ -707,44 +1505,96 @@ class BtKeyboard(object):
 
     # -- screen ----------------------------------------------------------
     def _render(self):
-        if self.quiet:
-            return
         with self.lock:
             n = self.sent
             last = "".join(self.last)
             conn = ", ".join(self.connected) if self.connected else "-"
+            is_conn = bool(self.connected)
         code = _PASSKEY["code"]
-        if self.connected:
-            head = "\x1b[1;32mCONNECTED\x1b[0m"
+        target = self.slots.get(self.active_slot)
+        if is_conn:
+            link_mode = "ready"
+            if target:
+                disp_host = _ascii_host_label(target.get("name"), target.get("addr"), self.active_slot)
+            else:
+                disp_host = _ascii_host_label(conn, "", self.active_slot)
+        elif self.pair_mode or not target:
+            link_mode = "pair"
+            disp_host = "PAIR SLOT %d..." % self.active_slot
         else:
-            head = "\x1b[1;37madvertising\x1b[0m"
+            link_mode = "conn"
+            disp_host = _ascii_host_label(target.get("name"), target.get("addr"), self.active_slot)
+
+        notify_status(is_conn, self._notify, n, code, disp_host)
+        notify_slots(self.active_slot, self._slot_mask(), link_mode, disp_host)
+        if self.quiet:
+            return
+        if is_conn:
+            head = "\x1b[1;32mCONNECTED\x1b[0m"
+        elif link_mode == "pair":
+            head = "\x1b[1;36mPAIRING SLOT %d\x1b[0m" % self.active_slot
+        else:
+            head = "\x1b[1;33mCONNECTING S%d\x1b[0m" % self.active_slot
         lines = [
             "\x1b[1;37m BT Keyboard\x1b[0m  " + self.name,
             "",
             " " + head + "   notify: " + ("yes" if self._notify else "no"),
-            " host: " + (conn[:24] if self.connected else "-"),
+            " host: " + disp_host[:24],
             "",
             " sent %-6d%s" % (n, ("  pair %06d" % code) if code else ""),
             " " + last[:30],
             "",
-            " pair: phone > Bluetooth",
-            "   tap \"CPZ Keyboard\"",
-            " quit: Ctrl+\\   keys: 46",
+            " slots: Alt+1/2/3   pair: Alt+P",
+            " quit: Hold Esc 3s or Alt+Esc",
         ]
         ui("\r\n".join(lines) + "\r\n")
+
+    # Local CPZ Cat hotkeys (Alt+<key> = ESC + <key> in Linux VT fallback mode)
+    # — intercepted locally and NEVER forwarded to the paired BLE host.
+    _CAT_HOTKEYS = {
+        b"d": "M toggle",
+        b"D": "M toggle",
+        b"c": "C next",
+        b"C": "C prev",
+        b"h": "H toggle",
+        b"H": "H toggle",
+        b"m": "A toggle",
+        b"M": "A toggle",
+        b"q": "O left",
+        b"Q": "O left",
+        b"e": "O right",
+        b"E": "O right",
+        b"w": "O reset",
+        b"W": "O reset",
+    }
 
     # -- stdin -----------------------------------------------------------
     def _decode(self, buf):
         """Split a byte buffer into key events; returns leftover."""
         while buf:
             if buf[0:1] == b"\x1b":
+                if len(buf) >= 2 and buf[1:2] in (b"1", b"2", b"3"):
+                    self.switch_slot(int(buf[1:2].decode()))
+                    buf = buf[2:]
+                    continue
+                if len(buf) >= 2 and buf[1:2] in (b"p", b"P"):
+                    self.enter_pair_mode(smart_empty=True)
+                    buf = buf[2:]
+                    continue
+                if len(buf) >= 2 and buf[1:2] in self._CAT_HOTKEYS:
+                    cmd = self._CAT_HOTKEYS[buf[1:2]]
+                    notify_cmd(cmd)
+                    log("cat hotkey %r -> %s" % (buf[0:2], cmd))
+                    buf = buf[2:]
+                    continue
                 seq = self._match_seq(buf)
                 if seq is None:
                     if len(buf) == 1:
-                        break               # wait for more
-                    key = char_to_key("\x1b")
-                    if key:
-                        self.key(*key)
+                        break               # wait briefly for escape seq or Alt+key
+                    if buf.startswith(b"\x1b[") or buf.startswith(b"\x1bO"):
+                        if len(buf) < 6:
+                            break           # incomplete CSI/SS3 sequence
+                    self.key(0, K_ESC)
                     buf = buf[1:]
                     continue
                 name, key = seq
@@ -809,14 +1659,24 @@ def main():
     ap = argparse.ArgumentParser(description="CPZ as a BLE HID keyboard")
     ap.add_argument("--name", default="CPZ Keyboard")
     ap.add_argument("--quiet", action="store_true", help="no screen output")
+    ap.add_argument("--no-cat", action="store_true",
+                    help="use plain text terminal UI instead of KuroCat fb0 UI")
+    ap.add_argument("--cat-mode", choices=("2d", "3d"), default=None,
+                    help="KuroCat renderer mode (default: saved preference or 3d)")
+    ap.add_argument("--cat-skin", default=None,
+                    help="KuroCat coat skin (black/orange-tabby/calico/tuxedo/ragdoll/siamese)")
+    ap.add_argument("--cat-bg", choices=("teal", "dark", "warm"), default="teal",
+                    help="KuroCat backdrop theme (default: teal)")
+    ap.add_argument("--stdin", action="store_true",
+                    help="force VT stdin input instead of direct Linux evdev keyboard")
+    ap.add_argument("--evdev", default=None,
+                    help="explicit /dev/input/eventN keyboard device path")
     ap.add_argument("--dump", action="store_true",
                     help="only dump raw key bytes (no bluetooth)")
     args = ap.parse_args()
 
     if args.dump:
         return dump_keys()
-
-    _QUIET[0] = args.quiet
 
     # one instance only: a second copy would register a second HID service
     # and iOS would see two keyboards (and subscribe to the wrong handles)
@@ -828,23 +1688,68 @@ def main():
         print("BT Keyboard is already running (second instance refused).")
         return 1
 
+    # Auto-launch KuroCat on /dev/fb0 when available unless --no-cat/--quiet
+    cat_proc = None
+    cat_log = None
+    if not args.quiet and not args.no_cat:
+        cat_bin = _find_cpzcat()
+        if cat_bin and os.path.exists("/dev/fb0"):
+            try:
+                cat_log = open("/tmp/cpzcat.log", "a")
+                cmd = [cat_bin, "--hud", "--bg", args.cat_bg]
+                if args.cat_mode:
+                    cmd.extend(["--mode", args.cat_mode])
+                if args.cat_skin:
+                    cmd.extend(["--skin", args.cat_skin])
+                cat_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=cat_log,
+                )
+                args.quiet = True
+                if sys.stdout.isatty():
+                    sys.stdout.write("\x1b[?25l")
+                    sys.stdout.flush()
+                log("launched cpzcat pid=%d cmd=%r" % (cat_proc.pid, cmd))
+            except Exception as e:
+                log("cpzcat launch failed: %s" % e)
+                cat_proc = None
+
+    _QUIET[0] = args.quiet
+
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 
     try:
         kb = BtKeyboard(name=args.name, quiet=args.quiet)
     except Exception as e:
+        if cat_proc is not None:
+            try:
+                cat_proc.terminate()
+                cat_proc.wait(timeout=1.0)
+            except Exception:
+                pass
         print("failed to start: %s" % e)
         return 1
 
     loop = GLib.MainLoop()
-    state = {"buf": b"", "stop": False}
+    state = {"buf": b"", "stop": False, "esc_timer": None}
+
+    def _flush_bare_esc():
+        state["esc_timer"] = None
+        if state["buf"] == b"\x1b":
+            state["buf"] = b""
+            kb.key(0, K_ESC)
+        return False
 
     def shutdown(reason=""):
         if state["stop"]:
             return
         state["stop"] = True
+        log("shutdown: %s" % reason)
+        notify_exit_hold(0, 0)
         try:
-            kb.adv_mgr.UnregisterAdvertisement(dbus.ObjectPath(ADV_PATH))
+            kb.cleanup_slots()
         except Exception:
             pass
         try:
@@ -864,35 +1769,247 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, on_signal)
 
-    fd = sys.stdin.fileno()
+    fd = None
     saved = None
-    if sys.stdin.isatty():
-        saved = termios.tcgetattr(fd)
-        tty.setraw(fd)
+    ev_fd = None
+    use_evdev = False
 
-    def on_stdin(_fd, _cond):
-        try:
-            data = os.read(_fd, 512)
-        except OSError:
-            return False
-        if not data:
-            return False
-        if any(k in data for k in QUIT_KEYS):
-            shutdown("quit key")
-            return False
-        state["buf"] = kb._decode(state["buf"] + data)
-        return True
+    if not args.stdin:
+        ev_fd, ev_path, ev_name, is_tca8418 = open_evdev_keyboard(args.evdev)
+        if ev_fd is not None:
+            use_evdev = True
+            log("input=evdev path=%s name=%r tca8418=%s" % (ev_path, ev_name, is_tca8418))
+
+    if use_evdev:
+        ev_state = {
+            "mods": 0,
+            "active_hid": {},   # evdev code -> hid usage (for key-up sound)
+            "consumed": set(),  # evdev codes swallowed by local hotkeys
+            "esc_start": None,  # monotonic timestamp while bare ESC is held
+            "esc_timer": None,
+            "esc_shown": False,
+        }
+
+        def _cancel_esc_hold(send_clear=True):
+            if ev_state["esc_timer"] is not None:
+                try:
+                    GLib.source_remove(ev_state["esc_timer"])
+                except Exception:
+                    pass
+                ev_state["esc_timer"] = None
+            was_shown = ev_state["esc_shown"]
+            ev_state["esc_start"] = None
+            ev_state["esc_shown"] = False
+            if send_clear and was_shown:
+                notify_exit_hold(0, 0)
+            return was_shown
+
+        def _tick_esc_hold():
+            t0 = ev_state["esc_start"]
+            if t0 is None or state["stop"]:
+                ev_state["esc_timer"] = None
+                return False
+            elapsed = time.monotonic() - t0
+            if elapsed < ESC_HOLD_SHOW_S:
+                return True
+            ev_state["esc_shown"] = True
+            if elapsed >= ESC_HOLD_EXIT_S:
+                ev_state["esc_timer"] = None
+                ev_state["esc_start"] = None
+                notify_exit_hold(100, 0)
+                log("hold ESC 3s -> exiting")
+                shutdown("hold esc 3s")
+                return False
+            pct = max(1, min(99, int((elapsed / ESC_HOLD_EXIT_S) * 100.0)))
+            rem = max(1, int(math.ceil(ESC_HOLD_EXIT_S - elapsed)))
+            notify_exit_hold(pct, rem)
+            return True
+
+        def on_evdev(_fd, _cond):
+            try:
+                raw = os.read(_fd, _EV_STRUCT.size * 64)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not raw:
+                return True
+            n = len(raw) - (len(raw) % _EV_STRUCT.size)
+            for off in range(0, n, _EV_STRUCT.size):
+                _sec, _usec, kind, code, value = _EV_STRUCT.unpack_from(raw, off)
+                if kind != EV_KEY:
+                    continue
+                if code in _EVDEV_MODS:
+                    bit = _EVDEV_MODS[code]
+                    if value == 0:
+                        ev_state["mods"] &= ~bit
+                    else:
+                        ev_state["mods"] |= bit
+                    continue
+                if code in _EVDEV_IGNORE:
+                    continue
+
+                if value == 0:
+                    # Release of bare ESC: quick tap (<0.28s) sends real ESC to BLE host;
+                    # partial hold (>=0.28s) cancels exit cleanly with a helpful hint!
+                    if code == 1 and ev_state["esc_start"] is not None:
+                        elapsed = time.monotonic() - ev_state["esc_start"]
+                        was_shown = _cancel_esc_hold(send_clear=True)
+                        if elapsed < ESC_HOLD_SHOW_S and not was_shown:
+                            kb.key(0, K_ESC)
+                            notify_ui_up(K_ESC)
+                        else:
+                            notify_toast("HOLD ESC 3S:EXIT")
+                        continue
+                    if code in ev_state["consumed"]:
+                        ev_state["consumed"].discard(code)
+                        continue
+                    usage = ev_state["active_hid"].pop(code, 0)
+                    if usage:
+                        notify_ui_up(usage)
+                    continue
+
+                # Any non-ESC press cancels an in-progress ESC hold
+                if code != 1 and value == 1 and ev_state["esc_start"] is not None:
+                    _cancel_esc_hold(send_clear=True)
+
+                held_mods = ev_state["mods"]
+                alt_held = bool(held_mods & (MOD_LALT | MOD_RALT))
+                ctrl_held = bool(held_mods & (MOD_LCTRL | MOD_RCTRL))
+                shift_held = bool(held_mods & (MOD_LSHIFT | MOD_RSHIFT))
+
+                # Bare ESC hold-to-exit (3s countdown with visual bar; quick tap still sends ESC!)
+                if code == 1 and not alt_held and not ctrl_held and not shift_held:
+                    if value == 1 and ev_state["esc_start"] is None:
+                        ev_state["esc_start"] = time.monotonic()
+                        ev_state["esc_shown"] = False
+                        ev_state["esc_timer"] = GLib.timeout_add(50, _tick_esc_hold)
+                    continue
+
+                # Instant quit shortcuts: Alt+Esc or Ctrl+\
+                if (alt_held and not ctrl_held and code == 1) or (
+                    ctrl_held and ((is_tca8418 and code == 86) or ((not is_tca8418) and code == 43))
+                ):
+                    ev_state["consumed"].add(code)
+                    log("quit shortcut code=%d mods=%02x" % (code, held_mods))
+                    shutdown("quit key")
+                    return False
+
+                # Multi-device BLE slot switching & pairing: Alt+1/2/3, Alt+P, Alt+Backspace
+                if alt_held and not ctrl_held and code in _EVDEV_ALT_SLOT_KEYS:
+                    if value == 1:
+                        kb.switch_slot(_EVDEV_ALT_SLOT_KEYS[code])
+                    ev_state["consumed"].add(code)
+                    continue
+                if alt_held and not ctrl_held and code == _EVDEV_ALT_PAIR_KEY:
+                    if value == 1:
+                        kb.enter_pair_mode(smart_empty=True)
+                    ev_state["consumed"].add(code)
+                    continue
+                if alt_held and not ctrl_held and code == _EVDEV_ALT_FORGET_KEY:
+                    if value == 1:
+                        kb.forget_active_slot()
+                    ev_state["consumed"].add(code)
+                    continue
+
+                # Local CPZ Cat hotkeys: Alt + D/C/H/M/Q/E/W (never sent to BLE host!)
+                if alt_held and not ctrl_held and code in _EVDEV_ALT_HOTKEYS:
+                    cmd, allow_rep = _EVDEV_ALT_HOTKEYS[code]
+                    if value == 1 or allow_rep:
+                        if code == 46 and shift_held:
+                            cmd = "C prev"
+                        notify_cmd(cmd)
+                        log("cat evdev hotkey code=%d mods=%02x -> %s" % (code, held_mods, cmd))
+                    ev_state["consumed"].add(code)
+                    continue
+
+                mapped = evdev_to_hid(code, held_mods, is_tca8418)
+                if mapped:
+                    mods, usage = mapped
+                    ev_state["active_hid"][code] = usage
+                    kb.key(mods, usage)
+            return True
+
+        GLib.io_add_watch(ev_fd, GLib.IO_IN, on_evdev)
+    else:
+        log("input=stdin fallback")
+        fd = sys.stdin.fileno()
+        if sys.stdin.isatty():
+            saved = termios.tcgetattr(fd)
+            tty.setraw(fd)
+
+        def on_stdin(_fd, _cond):
+            try:
+                data = os.read(_fd, 512)
+            except OSError:
+                return False
+            if not data:
+                return False
+            if any(k in data for k in QUIT_KEYS):
+                shutdown("quit key")
+                return False
+            state["buf"] = kb._decode(state["buf"] + data)
+            if state["esc_timer"] is not None:
+                GLib.source_remove(state["esc_timer"])
+                state["esc_timer"] = None
+            if state["buf"] == b"\x1b":
+                state["esc_timer"] = GLib.timeout_add(45, _flush_bare_esc)
+            return True
+
+        GLib.io_add_watch(fd, GLib.IO_IN, on_stdin)
 
     threading.Thread(target=kb._sender_loop, daemon=True).start()
-    GLib.io_add_watch(fd, GLib.IO_IN, on_stdin)
     kb._render()
+
+    # Periodic BT state sync so cpzcat receives initial state once its socket binds
+    def _sync_pet():
+        if state["stop"]:
+            return False
+        if cat_proc is not None and cat_proc.poll() is not None:
+            log("cpzcat exited unexpectedly rc=%s -> shutting down" % cat_proc.returncode)
+            shutdown("cpzcat exited")
+            return False
+        kb._render()
+        return True
+
+    GLib.timeout_add(300, lambda: (kb._render(), False)[1])
+    GLib.timeout_add(1500, _sync_pet)
 
     try:
         loop.run()
     finally:
-        if saved is not None:
+        try:
+            kb.cleanup_slots()
+        except Exception:
+            pass
+        if ev_fd is not None:
+            try:
+                os.close(ev_fd)
+            except OSError:
+                pass
+        if cat_proc is not None:
+            try:
+                cat_proc.terminate()
+                cat_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    cat_proc.kill()
+                except Exception:
+                    pass
+        if cat_log is not None:
+            try:
+                cat_log.close()
+            except Exception:
+                pass
+        if saved is not None and fd is not None:
             try:
                 termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            except Exception:
+                pass
+        if sys.stdout.isatty():
+            try:
+                sys.stdout.write("\x1b[?25h")
+                sys.stdout.flush()
             except Exception:
                 pass
         if not args.quiet:
