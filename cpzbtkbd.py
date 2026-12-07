@@ -873,9 +873,11 @@ class Advertisement(dbus.service.Object):
             "Includes": dbus.Array(["tx-power"], signature="s"),
         }
         if discoverable:
-            # Sets LE AD Flag 0x02 (LE General Discoverable Mode) independently of
-            # Classic BR/EDR Adapter1.Discoverable=False; Windows 10/11 hides BLE
-            # peripherals that omit this flag even though iOS still displays them.
+            # With Type="peripheral", BlueZ always sets MGMT_ADV_FLAG_CONNECTABLE
+            # and broadcasts connectable ADV_IND (src/advertising.c:get_adv_flags).
+            # Discoverable only adds 0x02 (LE General Discoverable) to AD Flags
+            # -> 0x06 instead of 0x04, which Windows 10/11 expects for discovery,
+            # while leaving Classic BR/EDR Adapter1.Discoverable=False untouched.
             self._props["Discoverable"] = dbus.Boolean(True)
             self._props["DiscoverableTimeout"] = dbus.UInt16(0)
 
