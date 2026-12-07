@@ -241,6 +241,12 @@ enum AudioCmd {
     Toggle,
 }
 
+enum HelpCmd {
+    On,
+    Off,
+    Toggle,
+}
+
 enum InputEvent {
     HidKey { hid: u8, mods: u8 },
     HidKeyUp { hid: u8 },
@@ -268,6 +274,7 @@ enum InputEvent {
     Headset(HeadsetCmd),
     Orbit(OrbitCmd),
     Audio(AudioCmd),
+    Help(HelpCmd),
 }
 
 fn ascii_to_hid(b: u8) -> Option<(u8, u8)> {
@@ -423,6 +430,15 @@ fn parse_datagram(data: &[u8], out: &mut VecDeque<InputEvent>) {
                     parsed_any = true;
                     continue;
                 }
+            } else if let Some(rest) = line.strip_prefix("? ") {
+                let cmd = match rest.trim().to_ascii_lowercase().as_str() {
+                    "on" | "1" | "show" => HelpCmd::On,
+                    "off" | "0" | "hide" => HelpCmd::Off,
+                    _ => HelpCmd::Toggle,
+                };
+                out.push_back(InputEvent::Help(cmd));
+                parsed_any = true;
+                continue;
             }
         }
         if parsed_any {
@@ -1270,6 +1286,13 @@ fn main() {
                         };
                         hud_state.toast_until = t + 1.6;
                         save_prefs(mode_3d, skin, muted);
+                    }
+                    InputEvent::Help(cmd) => {
+                        hud_state.show_help = match cmd {
+                            HelpCmd::On => true,
+                            HelpCmd::Off => false,
+                            HelpCmd::Toggle => !hud_state.show_help,
+                        };
                     }
                 }
             }

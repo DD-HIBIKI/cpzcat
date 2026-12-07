@@ -1,0 +1,12 @@
+# 统一换行：源码与文档一律 LF，二进制不转换
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.mesh binary
+*.rgba binary
+*.bin binary
+*.cube binary
+*.deb binary

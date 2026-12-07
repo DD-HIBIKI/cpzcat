@@ -30,6 +30,7 @@ pub struct HudState {
     pub exit_hold_until: f32,
     pub toast: String,
     pub toast_until: f32,
+    pub show_help: bool,
 }
 
 impl Default for HudState {
@@ -59,6 +60,7 @@ impl Default for HudState {
             exit_hold_until: -10.0,
             toast: String::new(),
             toast_until: -10.0,
+            show_help: false,
         }
     }
 }
@@ -255,6 +257,12 @@ fn truncate_ascii(s: &str, max_chars: usize) -> String {
 
 /// Draw the sleek left-column BT Keyboard HUD onto the 320x170 RGB888 buffer.
 pub fn draw(buf: &mut [u8], state: &HudState, t: f32) {
+    let show_pair = state.passkey.is_some() && t < state.passkey_until;
+    if state.show_help && !show_pair {
+        draw_help_overlay(buf, state, t);
+        return;
+    }
+
     let card_x = 8;
     let card_w = 114;
 
@@ -329,7 +337,6 @@ pub fn draw(buf: &mut [u8], state: &HudState, t: f32) {
     );
 
     // 2) Middle card: PAIRING CODE overlay OR live keycap + typing stats
-    let show_pair = state.passkey.is_some() && t < state.passkey_until;
     if show_pair {
         let code = state.passkey.as_deref().unwrap_or("000000");
         fill_round_box(
@@ -495,13 +502,94 @@ pub fn draw(buf: &mut [u8], state: &HudState, t: f32) {
             (12, 22, 30, 125),
             (115, 195, 220, 56),
         );
-        let hint = match ((t as i32) / 4) % 4 {
+        let hint = match ((t as i32) / 4) % 5 {
             0 => "A+1-3:DEV A+P",
             1 => "A+D:3D  A+C:CAT",
             2 => "A+M:MUTE A+H:HP",
+            3 => "A+/:HELP  S+A+H",
             _ => "HOLD ESC: EXIT",
         };
         draw_text_centered(buf, card_x + card_w / 2, 151, hint, 1, (186, 214, 226, 205));
+    }
+}
+
+const HELP_ROWS: [(&str, &str); 10] = [
+    ("A+1/2/3", "SWITCH HOST"),
+    ("A+P", "PAIR NEW HOST"),
+    ("A+BS", "UNBIND SLOT"),
+    ("A+D", "2D / 3D MODE"),
+    ("A+C", "COAT (+SHIFT)"),
+    ("A+M", "MUTE SOUND"),
+    ("A+H", "HEADSET"),
+    ("A+Q/E/W", "3D CAM L/R/0"),
+    ("ESC 3S", "QUIT (A+ESC)"),
+    ("A+/", "HELP (S+A+H)"),
+];
+
+/// Draw the left-column on-screen shortcut cheat sheet (x=4..142, clear of 2D/3D cat & keyboard).
+fn draw_help_overlay(buf: &mut [u8], state: &HudState, t: f32) {
+    let card_x = 4;
+    let card_y = 4;
+    let card_w = 138;
+    let card_h = 162;
+
+    fill_round_box(
+        buf,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        (12, 22, 32, 228),
+        (115, 210, 235, 190),
+    );
+    fill_rect(buf, card_x + 2, card_y + 1, card_w - 4, 15, (24, 42, 58, 180));
+    draw_text(buf, card_x + 6, card_y + 5, "HOTKEYS", 1, (212, 240, 68, 255));
+    draw_text(buf, card_x + 84, card_y + 5, "A+/:HIDE", 1, (168, 214, 230, 230));
+    fill_rect(buf, card_x + 3, card_y + 16, card_w - 6, 1, (115, 195, 220, 115));
+
+    for (idx, &(key_col, desc_col)) in HELP_ROWS.iter().enumerate() {
+        let ry = 24 + idx as i32 * 12;
+        if idx % 2 == 1 {
+            fill_rect(buf, card_x + 2, ry - 2, card_w - 4, 11, (22, 38, 52, 95));
+        }
+        draw_text(buf, card_x + 6, ry, key_col, 1, (212, 240, 68, 255));
+        draw_text(buf, card_x + 54, ry, desc_col, 1, (236, 246, 252, 250));
+    }
+
+    fill_rect(buf, card_x + 3, 144, card_w - 6, 1, (115, 195, 220, 95));
+    let show_exit_hold = state.exit_hold_pct > 0 && t < state.exit_hold_until;
+    if show_exit_hold {
+        let bx = card_x + 3;
+        let bw = card_w - 6;
+        fill_round_box(
+            buf,
+            bx,
+            147,
+            bw,
+            15,
+            (38, 18, 20, 235),
+            (252, 118, 86, 255),
+        );
+        let inner_w = bw - 4;
+        let fill_w = ((inner_w as u32 * (state.exit_hold_pct.min(100) as u32)) / 100) as i32;
+        if fill_w > 0 {
+            fill_rect(buf, bx + 2, 149, fill_w, 11, (224, 74, 58, 220));
+        }
+        let msg = if state.exit_hold_pct >= 100 || state.exit_hold_rem == 0 {
+            "EXITING...".to_string()
+        } else {
+            format!("HOLD ESC {}S...", state.exit_hold_rem)
+        };
+        draw_text_centered(buf, card_x + card_w / 2, 151, &msg, 1, (255, 250, 245, 255));
+    } else {
+        draw_text_centered(
+            buf,
+            card_x + card_w / 2,
+            151,
+            "A+/ OR S+A+H: CLOSE",
+            1,
+            (168, 214, 230, 225),
+        );
     }
 }
 

@@ -41,6 +41,14 @@
    同一公有 MAC 与同一套 `GattCharacteristic1`（`PropertiesChanged` 会群发给所有已连主机），且已配对的另一台
    主机会在后台反复自动连上又被踢掉形成死循环。因此保持单连接策略，配对新主机前通过 `Alt+P` / 空槽 `Alt+2/3`
    先断旧并临时屏蔽旧槽位，再开放广播。
+10. **2.4 GHz Wi-Fi/BLE 共存与 Peripheral 连接参数更新（`hcitool lecup`）**：Broadcom/Cypress 芯片在
+    `brcmfmac` 开启 Wi-Fi 省电（尤其同连同一台 iPhone 2.4 GHz 热点）时容易出现 ACL 截断，而初始紧参数
+    （`latency=0`、`supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连。CPZ 是 BLE Peripheral，
+    `btmgmt set-sysconfig` 仅影响作为 Central 主动建链的默认偏好，对本场景无效；真正生效的是对活动 LE 句柄发
+    `hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600` 向 Central（iPhone）发起参数更新请求
+    （实测 iPhone 接受为 45 ms / latency 4 / 6000 ms）。`cpzbtkbd.py` 在 `connected`、`StartNotify` 及每次重连后
+    自动发送（`ETIMEDOUT(110)` 视为可能已生效不重试；每次均用 `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`，
+    防 `bluez` 升级重置 capability 后静默失效；`CPZ_BT_TUNE=0` 可关闭）。
 
 ## 渲染侧的两个约束
 

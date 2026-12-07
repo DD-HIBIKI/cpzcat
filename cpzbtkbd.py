@@ -14,6 +14,7 @@ Local hotkeys (intercepted on device, never forwarded to the paired host):
   - Alt+M                 : mute / unmute mechanical key sounds
   - Alt+H                 : toggle gaming headset (3.5mm jack auto-detects)
   - Alt+Q / Alt+W / Alt+E : orbit 3D camera left / reset / right
+  - Alt+/ or Shift+Alt+H  : toggle on-screen shortcut help overlay
 
 Quit by holding Esc for 3 seconds (visual countdown), Alt+Esc, or Ctrl+\\
 (a short Esc tap still forwards ESC to the paired host).
@@ -25,7 +26,9 @@ import json
 import math
 import os
 import queue
+import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -148,6 +151,217 @@ APP_PATH = "/org/cpz/btkbd"
 SVC_PATH = APP_PATH + "/service0"
 ADV_PATH = APP_PATH + "/advertisement"
 AGENT_PATH = APP_PATH + "/agent"
+
+# ---------------------------------------------------- BLE & Wi-Fi radio tuning
+# On Raspberry Pi CM0 (Broadcom/Cypress 2.4 GHz Wi-Fi/BLE combo), iPhone as BLE
+# Central initially negotiates tight parameters (latency=0, short timeout) that
+# drop under Wi-Fi/BLE coexistence jitter. As a BLE Peripheral, CPZ requests
+# relaxed parameters from the Central via `hcitool lecup` (min=24/30ms,
+# max=40/50ms, latency=4, timeout=600/6s) on connect and StartNotify.
+# Requires one-time file capabilities on hcitool (no root app needed):
+#   sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool
+# Controlled by env CPZ_BT_TUNE: set to "0"/"off"/"false" to disable tuning.
+BLE_CONN_MIN_INTERVAL = 24     # 30 ms (units of 1.25 ms)
+BLE_CONN_MAX_INTERVAL = 40     # 50 ms (units of 1.25 ms)
+BLE_CONN_LATENCY = 4           # allow peripheral to skip up to 4 events
+BLE_SUPERVISION_TIMEOUT = 600  # 6000 ms = 6 s (units of 10 ms)
+BLE_LECUP_TIMEOUT_S = 8.0      # hcitool cmd_lecup waits up to 5000 ms internally
+HCITOOL_SETCAP_CMD = "sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool"
+WIFI_POWERSAVE_CMD = "sudo iw dev wlan0 set power_save off"
+
+
+def _bt_tune_enabled():
+    raw = os.environ.get("CPZ_BT_TUNE", "").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _find_sys_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _run_sys_cmd(argv, timeout=3.0):
+    """Run a system command best-effort; returns (rc, stdout, stderr, timed_out)."""
+    try:
+        res = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, (res.stdout or "").strip(), (res.stderr or "").strip(), False
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout.decode("utf-8", "ignore") if isinstance(e.stdout, bytes) else (e.stdout or "")).strip()
+        err = (e.stderr.decode("utf-8", "ignore") if isinstance(e.stderr, bytes) else (e.stderr or "")).strip()
+        return 110, out, err or "timeout", True
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, "", str(e), False
+
+
+def _has_file_cap(getcap_out, cap_name):
+    """Return True if `getcap` output grants `cap_name` with both e and p flags."""
+    target = cap_name.lower()
+    for token in (getcap_out or "").split():
+        m = re.match(r"^([a-z0-9_,]+)[+=]([a-z]+)$", token.lower())
+        if not m:
+            continue
+        names = [n.strip() for n in m.group(1).split(",") if n.strip()]
+        flags = m.group(2)
+        if target in names and "e" in flags and "p" in flags:
+            return True
+    return False
+
+
+def _check_hcitool_caps(hcitool_bin):
+    """Verify hcitool has cap_net_admin,cap_net_raw+ep (re-checked every time; apt upgrades reset caps).
+
+    Returns (ok, reason). When already running as root, returns (True, "root").
+    When `getcap` is unavailable, returns (None, "no-getcap") so caller may still try.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True, "root"
+    getcap_bin = _find_sys_bin("getcap")
+    if not getcap_bin:
+        return None, "getcap not found"
+    real_path = os.path.realpath(hcitool_bin)
+    rc, out, err, _timed_out = _run_sys_cmd([getcap_bin, real_path], timeout=2.0)
+    if rc != 0:
+        return None, err or ("getcap rc=%d" % rc)
+    if _has_file_cap(out, "cap_net_admin") and _has_file_cap(out, "cap_net_raw"):
+        return True, out
+    return False, out or "none"
+
+
+def _is_perm_error(msg):
+    low = (msg or "").lower()
+    return (
+        "operation not permitted" in low
+        or "permission denied" in low
+        or "(1)" in low
+        or "(-1)" in low
+    )
+
+
+def _is_lecup_timeout(rc, msg, timed_out):
+    if timed_out or rc == 110:
+        return True
+    low = (msg or "").lower()
+    return "(110)" in low or "connection timed out" in low
+
+
+def _disable_wifi_powersave():
+    """Turn off 2.4 GHz Wi-Fi power_save on wlan0 if present (suggest sudo if unprivileged)."""
+    if not os.path.isdir("/sys/class/net/wlan0"):
+        return False
+    iw_bin = _find_sys_bin("iw")
+    if not iw_bin:
+        log("wifi tune: iw not found; suggest: %s" % WIFI_POWERSAVE_CMD)
+        return False
+    rc_g, out_g, _err_g, _to_g = _run_sys_cmd([iw_bin, "dev", "wlan0", "get", "power_save"], timeout=2.0)
+    if rc_g == 0 and "power save: off" in out_g.lower():
+        log("wifi tune: wlan0 power_save already off")
+        return True
+    rc, out, err, _to = _run_sys_cmd([iw_bin, "dev", "wlan0", "set", "power_save", "off"], timeout=2.0)
+    if rc == 0:
+        log("wifi tune: wlan0 power_save off")
+        return True
+    detail = (err or out or ("rc=%d" % rc)).splitlines()[0][:120]
+    if _is_perm_error(detail) or (hasattr(os, "geteuid") and os.geteuid() != 0):
+        log("wifi tune: wlan0 power_save off requires root (%s); suggest: %s" % (detail, WIFI_POWERSAVE_CMD))
+    else:
+        log("wifi tune: wlan0 power_save off failed (%s)" % detail)
+    return False
+
+
+def _parse_le_handle(hcitool_con_out, peer_addr=""):
+    """Extract active LE connection handle from `hcitool con` output."""
+    if peer_addr:
+        m = re.search(
+            r"\bLE\s+" + re.escape(peer_addr) + r"\b.*?\bhandle\s+(\d+)",
+            hcitool_con_out,
+            re.IGNORECASE,
+        )
+        if m:
+            return m.group(1)
+    # Single-connection fallback (e.g. if controller reports an unmapped RPA)
+    all_le = re.findall(r"\bLE\s+[0-9A-Fa-f:]{17}\s+handle\s+(\d+)", hcitool_con_out)
+    if len(all_le) == 1:
+        return all_le[0]
+    return None
+
+
+def _tune_ble_active_conn(peer_addr, trigger="connect"):
+    """Request relaxed BLE connection parameters from Central via `hcitool lecup`.
+
+    Re-checks file capabilities on `hcitool` every invocation (bluez upgrades
+    reset capabilities). Treats ETIMEDOUT(110) as likely applied without retry.
+    """
+    hcitool_bin = _find_sys_bin("hcitool")
+    if not hcitool_bin:
+        log("ble tune[%s]: hcitool not found; skipped" % trigger)
+        return False
+
+    cap_ok, cap_info = _check_hcitool_caps(hcitool_bin)
+    if cap_ok is False:
+        log("ble tune[%s]: %s missing cap_net_admin,cap_net_raw+ep (%s); suggest: %s" % (
+            trigger, hcitool_bin, cap_info, HCITOOL_SETCAP_CMD))
+        return False
+
+    rc, con_out, con_err, _to = _run_sys_cmd([hcitool_bin, "con"], timeout=2.0)
+    if rc != 0:
+        detail = (con_err or con_out or ("rc=%d" % rc)).splitlines()[0][:120]
+        if _is_perm_error(detail):
+            log("ble tune[%s]: hcitool con no permission (%s); suggest: %s" % (
+                trigger, detail, HCITOOL_SETCAP_CMD))
+        else:
+            log("ble tune[%s]: hcitool con failed (%s)" % (trigger, detail))
+        return False
+
+    handle = _parse_le_handle(con_out, peer_addr)
+    if not handle:
+        log("ble tune[%s]: no active LE handle found for %s" % (trigger, peer_addr or "?"))
+        return False
+
+    rc, out, err, timed_out = _run_sys_cmd(
+        [
+            hcitool_bin, "lecup",
+            "--handle", str(handle),
+            "--min", str(BLE_CONN_MIN_INTERVAL),
+            "--max", str(BLE_CONN_MAX_INTERVAL),
+            "--latency", str(BLE_CONN_LATENCY),
+            "--timeout", str(BLE_SUPERVISION_TIMEOUT),
+        ],
+        timeout=BLE_LECUP_TIMEOUT_S,
+    )
+    if rc == 0:
+        log("ble tune[%s]: hcitool lecup handle=%s ok (min=%d max=%d lat=%d timeout=%d)" % (
+            trigger, handle, BLE_CONN_MIN_INTERVAL, BLE_CONN_MAX_INTERVAL,
+            BLE_CONN_LATENCY, BLE_SUPERVISION_TIMEOUT))
+        return True
+
+    detail = (err or out or ("rc=%d" % rc)).splitlines()[0][:120]
+    if _is_lecup_timeout(rc, detail, timed_out):
+        # hcitool lecup commonly returns ETIMEDOUT(110) when it misses the HCI
+        # Command Complete event even though the Central accepted the update.
+        # Do NOT retry to avoid spamming the Central with repeated L2CAP requests.
+        log("ble tune[%s]: hcitool lecup handle=%s timed out (110); likely applied, not retrying (%s)" % (
+            trigger, handle, detail))
+        return True
+
+    if _is_perm_error(detail):
+        log("ble tune[%s]: hcitool lecup handle=%s no permission (%s); suggest: %s" % (
+            trigger, handle, detail, HCITOOL_SETCAP_CMD))
+    else:
+        log("ble tune[%s]: hcitool lecup handle=%s failed (%s)" % (trigger, handle, detail))
+    return False
 
 # ---------------------------------------------------------------- HID report
 
@@ -790,6 +1004,11 @@ class BtKeyboard(object):
         self.temp_blocked = set()   # device paths WE temporarily blocked while switching/pairing
         self._settle_timer = None
         self._watched_paths = set()
+        self._tune_enabled = _bt_tune_enabled()
+        self._tune_lock = threading.Lock()
+        self._lecup_lock = threading.Lock()
+        self._tuned_stages = set()   # (dbus_path, "connect" | "notify")
+        self._conn_gen = {}          # dbus_path -> monotonic generation counter
         self.lock = threading.Lock()
         self.q = queue.Queue()
         self.leds = 0
@@ -898,6 +1117,80 @@ class BtKeyboard(object):
                 self.adapter.Set("org.bluez.Adapter1", k, v)
             except Exception as e:
                 print("set %s: %s" % (k, e), file=sys.stderr)
+        if self._tune_enabled:
+            threading.Thread(
+                target=self._startup_radio_tune,
+                name="radio-tune",
+                daemon=True,
+            ).start()
+        else:
+            log("radio tune: disabled via CPZ_BT_TUNE=0")
+
+    def _startup_radio_tune(self):
+        _disable_wifi_powersave()
+        hcitool_bin = _find_sys_bin("hcitool")
+        if hcitool_bin:
+            cap_ok, cap_info = _check_hcitool_caps(hcitool_bin)
+            if cap_ok is False:
+                log("ble tune[startup]: %s missing cap_net_admin,cap_net_raw+ep (%s); suggest: %s" % (
+                    hcitool_bin, cap_info, HCITOOL_SETCAP_CMD))
+        else:
+            log("ble tune[startup]: hcitool not found; BLE lecup unavailable")
+
+    def _clear_ble_tune_state(self, path=None, stage=None):
+        """Reset per-connection lecup markers so reconnects / resubscribes re-run lecup."""
+        with self._tune_lock:
+            if path is not None and stage is None:
+                self._conn_gen[path] = self._conn_gen.get(path, 0) + 1
+            if path is None and stage is None:
+                self._tuned_stages.clear()
+            else:
+                self._tuned_stages = {
+                    item for item in self._tuned_stages
+                    if not ((path is None or item[0] == path) and (stage is None or item[1] == stage))
+                }
+
+    def _schedule_ble_tune(self, path, trigger="connect", delay_s=0.0):
+        """Non-blocking `hcitool lecup` request on device connect and StartNotify."""
+        if not self._tune_enabled or not path:
+            return
+        with self._tune_lock:
+            if trigger == "connect":
+                # Fresh connection: bump generation and clear stale markers for this peer
+                self._conn_gen[path] = self._conn_gen.get(path, 0) + 1
+                self._tuned_stages = {item for item in self._tuned_stages if item[0] != path}
+            key = (path, trigger)
+            if key in self._tuned_stages:
+                return
+            self._tuned_stages.add(key)
+            gen = self._conn_gen.get(path, 0)
+
+        peer_addr = ""
+        info = self.known_devices.get(path)
+        if info and info.get("addr"):
+            peer_addr = info["addr"]
+        elif "/dev_" in path:
+            peer_addr = path.rsplit("/dev_", 1)[-1].replace("_", ":")
+
+        def _worker():
+            if delay_s > 0.0:
+                time.sleep(delay_s)
+            with self._lecup_lock:
+                # Abort cleanly if peer disconnected or reconnected while queued/waiting
+                with self._tune_lock:
+                    if self._conn_gen.get(path, 0) != gen:
+                        return
+                if path not in self.connected_paths:
+                    return
+                if trigger == "notify" and not self._notify:
+                    return
+                _tune_ble_active_conn(peer_addr, trigger=trigger)
+
+        threading.Thread(
+            target=_worker,
+            name="ble-lecup-" + trigger,
+            daemon=True,
+        ).start()
 
     def _register_gatt(self):
         loop = GLib.MainLoop()
@@ -1305,6 +1598,7 @@ class BtKeyboard(object):
             self.slots[slot] = None
             self.known_devices.pop(path, None)
             self.connected_paths.pop(path, None)
+            self._clear_ble_tune_state(path=path)
         self.enter_pair_mode(slot=slot, clear_slot=True)
         notify_toast("SLOT %d CLEARED" % slot)
 
@@ -1456,6 +1750,7 @@ class BtKeyboard(object):
                     return
                 self.connected_paths[path] = name
                 self._on_target_paired_connected(path, info)
+                self._schedule_ble_tune(path, trigger="connect")
             else:
                 if target and target["path"] != path:
                     log("disconnecting non-target peer %s (active slot %d is %s)" % (
@@ -1463,6 +1758,7 @@ class BtKeyboard(object):
                     self._dev_disconnect_async(path)
                     return
                 self.connected_paths[path] = name
+                self._schedule_ble_tune(path, trigger="connect")
                 if target is None:
                     self._on_target_paired_connected(path, info)
                 else:
@@ -1471,6 +1767,7 @@ class BtKeyboard(object):
                         self._schedule_adv_settle(1000)
         else:
             self.connected_paths.pop(path, None)
+            self._clear_ble_tune_state(path=path)
             target = self.slots.get(self.active_slot)
             if target and target["path"] == path and not self.pair_mode:
                 # Active target disconnected: re-enable advertising (keeping others blocked)
@@ -1499,8 +1796,13 @@ class BtKeyboard(object):
             target = self.slots.get(self.active_slot)
             if target and target["path"] in self.connected_paths:
                 self._schedule_adv_settle(1000)
+                self._schedule_ble_tune(target["path"], trigger="notify", delay_s=0.6)
+            elif self.connected_paths:
+                first_path = next(iter(self.connected_paths.keys()))
+                self._schedule_ble_tune(first_path, trigger="notify", delay_s=0.6)
         else:
             # HID notifications stopped -> keep LE advertising ON so target host can resubscribe
+            self._clear_ble_tune_state(stage="notify")
             self._cancel_settle_timer()
             self._ensure_adv(True)
         self._render()
@@ -1602,7 +1904,7 @@ class BtKeyboard(object):
         b"c": "C next",
         b"C": "C prev",
         b"h": "H toggle",
-        b"H": "H toggle",
+        b"H": "? toggle",
         b"m": "A toggle",
         b"M": "A toggle",
         b"q": "O left",
@@ -1611,6 +1913,8 @@ class BtKeyboard(object):
         b"E": "O right",
         b"w": "O reset",
         b"W": "O reset",
+        b"/": "? toggle",
+        b"?": "? toggle",
     }
 
     # -- stdin -----------------------------------------------------------
@@ -1957,12 +2261,23 @@ def main():
                     ev_state["consumed"].add(code)
                     continue
 
+                # On-screen shortcut help overlay: Alt+/ (or Alt+?); Shift+Alt+H also toggles below
+                is_help_slash = (is_tca8418 and code in (92, 93)) or ((not is_tca8418) and code == 53)
+                if alt_held and not ctrl_held and is_help_slash:
+                    if value == 1:
+                        notify_cmd("? toggle")
+                        log("cat evdev hotkey code=%d mods=%02x -> ? toggle" % (code, held_mods))
+                    ev_state["consumed"].add(code)
+                    continue
+
                 # Local CPZ Cat hotkeys: Alt + D/C/H/M/Q/E/W (never sent to BLE host!)
                 if alt_held and not ctrl_held and code in _EVDEV_ALT_HOTKEYS:
                     cmd, allow_rep = _EVDEV_ALT_HOTKEYS[code]
                     if value == 1 or allow_rep:
                         if code == 46 and shift_held:
                             cmd = "C prev"
+                        elif code == 35 and shift_held:
+                            cmd = "? toggle"
                         notify_cmd(cmd)
                         log("cat evdev hotkey code=%d mods=%02x -> %s" % (code, held_mods, cmd))
                     ev_state["consumed"].add(code)

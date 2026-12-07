@@ -125,7 +125,34 @@ sudo systemctl --user restart APPLaunch.service
 | `Alt + M` | 静音 / 恢复按键音（记忆状态） |
 | `Alt + H` | 手动切换电竞耳机（插拔 3.5 mm 仍自动联动） |
 | `Alt + Q` / `E` / `W` | 3D 视角左转 / 右转 / 回正 |
+| `Alt + /` · `Shift + Alt + H` | 显示 / 隐藏屏内快捷键帮助页（左侧 HUD 区） |
 | 长按 `Esc` 3 秒 · `Alt + Esc` · `Ctrl + \` | 退出回桌面 |
+
+## 蓝牙断联排查
+
+若连接 iPhone 等主机时出现**不定时断连、数秒内自动重连**（`/tmp/cpzbtkbd.log` 反复出现 `disconnected` → 几秒后 `connected` + `StartNotify`），通常不是配对或程序主动断开，而是以下三层叠加所致：
+
+1. **Broadcom/Cypress 芯片 2.4 GHz Wi-Fi/BLE 共存截断**：内核 `dmesg` 可见 `Bluetooth: hci0: ACL packet for unknown connection handle ...` / `Unexpected continuation frame (len 0)`，说明同颗射频芯片在 2.4 GHz 频段上出现碰撞丢帧。
+2. **初始 BLE 连接参数偏紧（主因）**：CPZ 作为 BLE **Peripheral（从设备）**、iPhone 作为 **Central（主设备）**，初始协商的连接参数偏紧（`interval 24..40` 即 30–50 ms、`conn_latency=0`、`supervision_timeout=42` 即 420 ms）。`latency=0` 要求每个连接事件都必须应答，只要主机因 Wi-Fi 调度错开一两个窗口，420 ms 内就会立刻判为断链。
+3. **Wi-Fi 省电加剧同频干扰**：`brcmfmac` 默认开启 `power_save enabled`，尤其当 CPZ 的 Wi-Fi 与 BLE 同时连着同一部手机的 2.4 GHz 热点时，冲突会越来越频繁。
+
+**代码里自动做了什么**：
+- **BLE 连接参数更新请求（`hcitool lecup`）**：CPZ 作为 Peripheral 不能单方面强改参数，最终由 Central（如 iPhone）决定是否接受。程序会在**每次设备连上（`connected`）**、**订阅 HID（`StartNotify`）**以及**每次重连后**，于后台非阻塞向 Central 发送一次 L2CAP/LE 连接参数更新请求：`hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600`（请求 30–50 ms 间隔、允许跳过 4 个连接事件、6 秒超时；iPhone 实测接受为 45 ms / latency 4 / 6000 ms）。
+  - 注：`hcitool lecup` 有时会返回 `Connection timed out(110)`，这通常只是未等到 HCI Command Complete 事件、Central 实际已接受参数；程序将其按「可能已生效」记日志且**不重复发请求**。
+  - 若不希望自动发参数更新请求，可设环境变量 `CPZ_BT_TUNE=0` 关闭。
+- **Wi-Fi 省电尝试关闭**：启动 `_power_on()` 时若检测到 `wlan0`，会尝试执行 `iw dev wlan0 set power_save off`；若当前非 root 权限不足，会在 `/tmp/cpzbtkbd.log` 明确提示手动命令，不影响主流程。
+
+**你需要手动做的一次性配置与改善**：
+1. **给 `hcitool` 授予能力（必做，一次性，无需让整个 App 跑 root）**：
+   ```sh
+   sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool
+   ```
+   授权后，APPLaunch 下的普通 `pi` 用户即可直接执行 `hcitool lecup`。注意：`apt upgrade` 升级 `bluez` 包后会重置文件 capability，因此程序**每次建链前都会用 `getcap` 实时检查**；若发现能力丢失，会在 `/tmp/cpzbtkbd.log` 打印上述 `setcap` 提示命令，重新执行一次即可。
+2. **关闭 Wi-Fi 省电**（`iw` 需要 `sudo`）：
+   ```sh
+   sudo iw dev wlan0 set power_save off
+   ```
+3. **避开 2.4 GHz 同频共存**：让 CPZ 改连 **5 GHz Wi-Fi**，或者纯当蓝牙键盘使用时暂时关闭 Wi-Fi，避免 Wi-Fi 与 BLE 同时连着同一部手机的 2.4 GHz 热点。
 
 ## 它是怎么工作的
 

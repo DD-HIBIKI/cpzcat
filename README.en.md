@@ -130,7 +130,34 @@ The package installs `/usr/local/bin/cpzcat` (renderer), `/usr/lib/cpzbtkbd/cpzb
 | `Alt + M` | Mute / unmute key sounds (remembered) |
 | `Alt + H` | Toggle the gaming headset (3.5 mm plug events still drive it) |
 | `Alt + Q` / `E` / `W` | 3D camera left / right / recentre |
+| `Alt + /` · `Shift + Alt + H` | Toggle on-screen shortcut help overlay (left HUD column) |
 | Hold `Esc` 3 s · `Alt + Esc` · `Ctrl + \` | Quit back to the desktop |
+
+## Bluetooth Disconnect Troubleshooting
+
+If the link to an iPhone (or other host) drops intermittently and reconnects on its own within a few seconds (`/tmp/cpzbtkbd.log` shows `disconnected` → `connected` + `StartNotify`), the cause is usually radio contention rather than pairing failure:
+
+1. **Broadcom/Cypress 2.4 GHz Wi-Fi/BLE coexistence truncation**: `dmesg` shows `Bluetooth: hci0: ACL packet for unknown connection handle ...` / `Unexpected continuation frame (len 0)` when Wi-Fi and BLE collide on the shared 2.4 GHz radio.
+2. **Tight initial BLE connection parameters (primary cause)**: CPZ acts as a BLE **Peripheral** while the phone/PC is the **Central**. Tight initial parameters (`interval 24..40` = 30–50 ms, `conn_latency=0`, `supervision_timeout=42` = 420 ms) require a response on every event and drop the link as soon as a brief Wi-Fi collision delays a couple of events.
+3. **Wi-Fi power save on the same 2.4 GHz channel**: `brcmfmac` enables `power_save` by default, which amplifies collisions — especially if CPZ's Wi-Fi and BLE are both connected to the same iPhone's 2.4 GHz hotspot.
+
+**What CPZ Cat does automatically**:
+- **BLE connection parameter update request (`hcitool lecup`)**: as a BLE Peripheral, CPZ cannot force link parameters unilaterally — the Central (e.g. iPhone) makes the final decision. On every **device connect**, **HID `StartNotify`**, and **reconnect**, `cpzbtkbd.py` sends a non-blocking `hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600` request (30–50 ms interval, latency 4, 6 s supervision timeout; verified accepted by iPhone as 45 ms / latency 4 / 6000 ms).
+  - Note: `hcitool lecup` often exits with `Connection timed out(110)` when it misses the HCI Command Complete event even though the Central applied the parameters; CPZ Cat logs this as likely applied and does **not** retry.
+  - Set `CPZ_BT_TUNE=0` to disable automatic tuning.
+- **Wi-Fi power save**: on startup (`_power_on()`), if `wlan0` exists, attempts `iw dev wlan0 set power_save off`; if unprivileged, logs an explicit `sudo` hint to `/tmp/cpzbtkbd.log` without affecting typing.
+
+**One-time setup & user-side steps**:
+1. **Grant file capabilities to `hcitool` (required once, safer than running the app as root)**:
+   ```sh
+   sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool
+   ```
+   Once set, the normal `pi` user under APPLaunch can run `hcitool lecup` directly without `sudo`. Because `bluez` package upgrades reset file capabilities, `cpzbtkbd.py` re-checks `getcap /usr/bin/hcitool` on every connection and logs the `setcap` command whenever capabilities are missing.
+2. **Turn off Wi-Fi power save** (`iw` requires `sudo`):
+   ```sh
+   sudo iw dev wlan0 set power_save off
+   ```
+3. **Avoid 2.4 GHz Wi-Fi/BLE overlap**: connect CPZ to a **5 GHz** network (or turn Wi-Fi off while using it purely as a Bluetooth keyboard) instead of sharing a 2.4 GHz phone hotspot with BLE.
 
 ## How it works
 
