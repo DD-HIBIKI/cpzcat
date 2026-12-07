@@ -146,6 +146,13 @@ def _find_cpzcat():
 BLUEZ = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
 HID_UUID = "00001812-0000-1000-8000-00805f9b34fb"
+# Pin the HID GATT service to a fixed handle (BlueZ 5.55+ GattService1.Handle).
+# Without a fixed handle, BlueZ allocates monotonically higher handles on every
+# app restart (0x001d -> 0x0047 -> ... -> 0x02d2), causing Windows to spawn
+# ghost BTHLEDEVICE HID instances / stall in WAIT.. after Service Changed, and
+# causing iOS to keep stale cached HID handles. 0x0500 stays far above BlueZ's
+# built-in GAP/GATT/DIS and PipeWire MIDI handles; falls back to auto if rejected.
+HID_SERVICE_HANDLE = 0x0500
 
 APP_PATH = "/org/cpz/btkbd"
 SVC_PATH = APP_PATH + "/service0"
@@ -153,17 +160,20 @@ ADV_PATH = APP_PATH + "/advertisement"
 AGENT_PATH = APP_PATH + "/agent"
 
 # ---------------------------------------------------- BLE & Wi-Fi radio tuning
-# On Raspberry Pi CM0 (Broadcom/Cypress 2.4 GHz Wi-Fi/BLE combo), iPhone as BLE
-# Central initially negotiates tight parameters (latency=0, short timeout) that
-# drop under Wi-Fi/BLE coexistence jitter. As a BLE Peripheral, CPZ requests
-# relaxed parameters from the Central via `hcitool lecup` (min=24/30ms,
-# max=40/50ms, latency=4, timeout=600/6s) on connect and StartNotify.
+# On Raspberry Pi CM0 (Broadcom/Cypress 2.4 GHz Wi-Fi/BLE combo), hosts such as
+# iPhone initially negotiate a short supervision timeout (e.g. 420 ms) that
+# drops under 2.4 GHz Wi-Fi/BLE coexistence jitter. As a BLE Peripheral, CPZ
+# requests low-latency, high-tolerance parameters from the Central via
+# `hcitool lecup` (min=12/15ms, max=24/30ms, latency=0, timeout=600/6s) once
+# per encrypted connection: 15-30 ms + latency=0 keeps typing snappy on both
+# Windows and iOS (satisfies Apple BLE min+15ms<=max), while timeout=6000 ms
+# prevents drops even when Store users leave Wi-Fi power_save enabled.
 # Requires one-time file capabilities on hcitool (no root app needed):
 #   sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool
 # Controlled by env CPZ_BT_TUNE: set to "0"/"off"/"false" to disable tuning.
-BLE_CONN_MIN_INTERVAL = 24     # 30 ms (units of 1.25 ms)
-BLE_CONN_MAX_INTERVAL = 40     # 50 ms (units of 1.25 ms)
-BLE_CONN_LATENCY = 4           # allow peripheral to skip up to 4 events
+BLE_CONN_MIN_INTERVAL = 12     # 15 ms (units of 1.25 ms; Apple BLE HID min)
+BLE_CONN_MAX_INTERVAL = 24     # 30 ms (units of 1.25 ms; min + 15 ms <= max)
+BLE_CONN_LATENCY = 0           # 0 skipped events for crisp low-latency typing
 BLE_SUPERVISION_TIMEOUT = 600  # 6000 ms = 6 s (units of 10 ms)
 BLE_LECUP_TIMEOUT_S = 8.0      # hcitool cmd_lecup waits up to 5000 ms internally
 BLE_LECUP_CONNECT_DELAY_S = 1.5  # settle delay after paired reconnect (encryption + MTU)
@@ -851,14 +861,23 @@ class Characteristic(GattObject):
 class Service(GattObject):
     IFACE = "org.bluez.GattService1"
 
-    def __init__(self, bus, path, uuid, primary=True):
-        super().__init__(bus, path, self.IFACE, {
+    def __init__(self, bus, path, uuid, primary=True, handle=None):
+        props = {
             "UUID": dbus.String(uuid),
             "Primary": dbus.Boolean(primary),
             "Characteristics": dbus.Array([], signature="o"),
-        })
+        }
+        if handle is not None:
+            props["Handle"] = dbus.UInt16(handle)
+        super().__init__(bus, path, self.IFACE, props)
         self.path = path
         self.chars = []
+
+    def drop_handle(self):
+        if "Handle" in self._props:
+            del self._props["Handle"]
+            return True
+        return False
 
     def add(self, char):
         self.chars.append(char)
@@ -1067,7 +1086,8 @@ class BtKeyboard(object):
         self.bus = dbus.SystemBus()
         self.app = Application(self.bus)
 
-        svc = Service(self.bus, SVC_PATH, HID_UUID)
+        self.svc = Service(self.bus, SVC_PATH, HID_UUID, handle=HID_SERVICE_HANDLE)
+        svc = self.svc
         self.app.add_service(svc)
         self._add_char(svc, "00002a4a-0000-1000-8000-00805f9b34fb",
                        ["read", "encrypt-read"],
@@ -1253,23 +1273,31 @@ class BtKeyboard(object):
         ).start()
 
     def _register_gatt(self):
-        loop = GLib.MainLoop()
-        done = {}
+        for _attempt in range(2):
+            loop = GLib.MainLoop()
+            done = {}
 
-        def ok():
-            done["ok"] = True
-            loop.quit()
+            def ok():
+                done["ok"] = True
+                loop.quit()
 
-        def err(e):
-            done["err"] = str(e)
-            loop.quit()
+            def err(e):
+                done["err"] = str(e)
+                loop.quit()
 
-        self.gatt_mgr.RegisterApplication(
-            dbus.ObjectPath(APP_PATH), {}, reply_handler=ok, error_handler=err)
-        GLib.timeout_add(5000, loop.quit)
-        loop.run()
-        if "err" in done:
-            raise RuntimeError("RegisterApplication failed: " + done["err"])
+            self.gatt_mgr.RegisterApplication(
+                dbus.ObjectPath(APP_PATH), {}, reply_handler=ok, error_handler=err)
+            GLib.timeout_add(5000, loop.quit)
+            loop.run()
+            if "ok" in done:
+                return
+            if "err" in done and self.svc.drop_handle():
+                log("RegisterApplication rejected fixed Handle=0x%04x (%s); retrying auto handle" % (
+                    HID_SERVICE_HANDLE, done["err"]))
+                continue
+            if "err" in done:
+                raise RuntimeError("RegisterApplication failed: " + done["err"])
+            raise RuntimeError("RegisterApplication timed out")
 
     def _register_adv(self):
         if self.adv_registered:

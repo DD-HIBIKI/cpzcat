@@ -137,7 +137,7 @@ sudo systemctl --user restart APPLaunch.service
 3. **Wi-Fi 省电加剧同频干扰**：`brcmfmac` 默认开启 `power_save enabled`，尤其当 CPZ 的 Wi-Fi 与 BLE 同时连着同一部手机的 2.4 GHz 热点时，冲突会越来越频繁。
 
 **代码里自动做了什么**：
-- **BLE 连接参数更新请求（`hcitool lecup`）**：CPZ 作为 Peripheral 不能单方面强改参数，最终由 Central（如 iPhone）决定是否接受。程序会在**每次设备连上（`connected`）**、**订阅 HID（`StartNotify`）**以及**每次重连后**，于后台非阻塞向 Central 发送一次 L2CAP/LE 连接参数更新请求：`hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600`（请求 30–50 ms 间隔、允许跳过 4 个连接事件、6 秒超时；iPhone 实测接受为 45 ms / latency 4 / 6000 ms）。
+- **BLE 连接参数更新请求（`hcitool lecup`）**：CPZ 作为 Peripheral 不能单方面强改参数，最终由 Central（如 iPhone / Windows）决定是否接受。程序会在链路**已配对且加密**后（已配对重连或首次配对 `StartNotify` 后 1.5 s，同一连接周期去重只发一次），于后台非阻塞向 Central 发送一次 L2CAP/LE 连接参数更新请求：`hcitool lecup --handle <H> --min 12 --max 24 --latency 0 --timeout 600`（请求 15–30 ms 低延迟间隔、零跳帧、6 秒超时，在保持 PC/手机打字跟手的同时抵御 2.4 GHz 共存丢包断联）。
   - 注：`hcitool lecup` 有时会返回 `Connection timed out(110)`，这通常只是未等到 HCI Command Complete 事件、Central 实际已接受参数；程序将其按「可能已生效」记日志且**不重复发请求**。
   - 若不希望自动发参数更新请求，可设环境变量 `CPZ_BT_TUNE=0` 关闭。
 - **Wi-Fi 省电尝试关闭**：启动 `_power_on()` 时若检测到 `wlan0`，会尝试执行 `iw dev wlan0 set power_save off`；若当前非 root 权限不足，会在 `/tmp/cpzbtkbd.log` 明确提示手动命令，不影响主流程。

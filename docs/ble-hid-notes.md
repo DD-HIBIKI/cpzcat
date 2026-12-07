@@ -28,7 +28,10 @@
    （内部是 `desc_create → Failed to parse characteristic properties`）。
 5. **单实例**（flock `/tmp/cpzbtkbd.lock`）：两个实例 = 两套同 UUID 的 HID 服务，
    iOS 订阅到旧句柄 → 收不到按键。
-6. BlueZ 句柄单调递增不复用：**App 重启后 iOS 可能还用旧缓存句柄**，重连一次手机蓝牙即可。
+6. **固定 GATT 服务句柄 `Handle = 0x0500`（防止句柄漂移导致 `WAIT..`）**：BlueZ 默认每次
+   `UnregisterApplication` + `RegisterApplication` 都单调递增句柄（`0x001d → 0x0047 → ... → 0x02d2`）绝不复用，
+   会导致 Windows 每次重启 App 都在设备管理器里残留幽灵 `BTHLEDEVICE\...&XXXX` 并在 `Service Changed` 重枚举时撞上 ATT 崩溃卡死在 `WAIT..`，也会让 iOS 因旧缓存句柄不再订阅 `StartNotify`。现已在 `GattService1` 固定
+   `HID_SERVICE_HANDLE = 0x0500`（旧版 BlueZ 若不支持则自动回退），连续重启 3 次实测所有特征句柄恒定 `0x0500..0x0514`，Windows 仅保持单个 `...&0500` 实例且秒级自动回连并触发 `StartNotify`。
 7. **GAP `0x2A00` Device Name 与 `LocalName` 必须同源**：扫描时手机看的是 `LEAdvertisement1.LocalName`，
    但配对连接后 iOS 会读取 BlueZ `Adapter1.Alias` 提供的 GAP `0x2A00` 名称；若适配器此前被设过旧 Alias
    （如 `CPZ Keyboard`），重启 App 后手机名就会翻回旧名。`_power_on()` 现已把 `Adapter1.Alias` 同步为
@@ -48,11 +51,11 @@
    主机会在后台反复自动连上又被踢掉形成死循环。因此保持单连接策略，配对新主机前通过 `Alt+P` / 空槽 `Alt+2/3`
    先断旧并临时屏蔽旧槽位，再开放广播。
 11. **2.4 GHz Wi-Fi/BLE 共存与 Peripheral 连接参数更新（`hcitool lecup`）**：Broadcom/Cypress 芯片在
-    `brcmfmac` 开启 Wi-Fi 省电（尤其同连同一台 iPhone 2.4 GHz 热点）时容易出现 ACL 截断，而初始紧参数
-    （`latency=0`、`supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连。CPZ 是 BLE Peripheral，
+    `brcmfmac` 开启 Wi-Fi 省电（尤其同连同一台 iPhone 2.4 GHz 热点）时容易出现 ACL 截断，而初始短超时
+    （如 `supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连。CPZ 是 BLE Peripheral，
     `btmgmt set-sysconfig` 仅影响作为 Central 主动建链的默认偏好，对本场景无效；真正生效的是对活动 LE 句柄发
-    `hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600` 向 Central（iPhone/Windows）发起参数更新请求
-    （实测 iPhone 接受为 45 ms / latency 4 / 6000 ms）。`cpzbtkbd.py` 仅在链路**已配对且加密**（`hcitool con` 含 `ENCRYPT`）后，
+    `hcitool lecup --handle <H> --min 12 --max 24 --latency 0 --timeout 600` 向 Central（iPhone/Windows）发起低延迟高容忍参数更新
+    （15–30 ms 间隔满足 Apple `min+15ms<=max`、零跳帧避免 PC 打字迟滞、6000 ms 超时在商店默认开着 Wi-Fi 省电时也能抗丢包不断联）。`cpzbtkbd.py` 仅在链路**已配对且加密**（`hcitool con` 含 `ENCRYPT`）后，
     于已配对重连 +1.5 s 或首次配对 `StartNotify` +1.5 s 触发且同一连接周期去重只发一次，避免未加密配对阶段与 SMP/MTU
     握手碰撞导致 Windows `reason 0 / Function not implemented (38)` 断联（`ETIMEDOUT(110)` 视为可能已生效不重试；
     每次均用 `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`；`CPZ_BT_TUNE=0` 可关闭）。
