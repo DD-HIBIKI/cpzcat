@@ -166,6 +166,10 @@ BLE_CONN_MAX_INTERVAL = 40     # 50 ms (units of 1.25 ms)
 BLE_CONN_LATENCY = 4           # allow peripheral to skip up to 4 events
 BLE_SUPERVISION_TIMEOUT = 600  # 6000 ms = 6 s (units of 10 ms)
 BLE_LECUP_TIMEOUT_S = 8.0      # hcitool cmd_lecup waits up to 5000 ms internally
+BLE_LECUP_CONNECT_DELAY_S = 1.5  # settle delay after paired reconnect (encryption + MTU)
+BLE_LECUP_NOTIFY_DELAY_S = 1.5   # settle delay after StartNotify (HID Report Map reads)
+BLE_ADV_MIN_INTERVAL_MS = 20   # 20 ms fast-connectable HID advertising (BlueZ default is 1280 ms)
+BLE_ADV_MAX_INTERVAL_MS = 40   # 40 ms max interval for fast Windows/iOS discovery & reconnect
 HCITOOL_SETCAP_CMD = "sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool"
 WIFI_POWERSAVE_CMD = "sudo iw dev wlan0 set power_save off"
 
@@ -281,28 +285,54 @@ def _disable_wifi_powersave():
     return False
 
 
-def _parse_le_handle(hcitool_con_out, peer_addr=""):
-    """Extract active LE connection handle from `hcitool con` output."""
+def _parse_le_conn(hcitool_con_out, peer_addr=""):
+    """Extract (handle, encrypted) for active LE peer from `hcitool con` output.
+
+    `encrypted` is True if `lm` includes `ENCRYPT`, False if `lm` is present
+    without `ENCRYPT`, or None if `lm` flags are absent in the output line.
+    """
+    matched_line = None
     if peer_addr:
-        m = re.search(
-            r"\bLE\s+" + re.escape(peer_addr) + r"\b.*?\bhandle\s+(\d+)",
-            hcitool_con_out,
+        pat = re.compile(
+            r"\bLE\s+" + re.escape(peer_addr) + r"\b.*?\bhandle\s+(\d+)(.*)$",
             re.IGNORECASE,
         )
-        if m:
-            return m.group(1)
-    # Single-connection fallback (e.g. if controller reports an unmapped RPA)
-    all_le = re.findall(r"\bLE\s+[0-9A-Fa-f:]{17}\s+handle\s+(\d+)", hcitool_con_out)
-    if len(all_le) == 1:
-        return all_le[0]
-    return None
+        for line in (hcitool_con_out or "").splitlines():
+            m = pat.search(line)
+            if m:
+                matched_line = (m.group(1), m.group(2))
+                break
+    if matched_line is None:
+        # Single-connection fallback (e.g. if controller reports an unmapped RPA)
+        all_le = re.findall(
+            r"\bLE\s+[0-9A-Fa-f:]{17}\s+handle\s+(\d+)(.*)$",
+            hcitool_con_out or "",
+            re.MULTILINE,
+        )
+        if len(all_le) == 1:
+            matched_line = all_le[0]
+    if matched_line is None:
+        return None, None
+    handle, tail = matched_line
+    lm = re.search(r"\blm\s+(.*)$", tail, re.IGNORECASE)
+    if not lm:
+        return handle, None
+    flags = set(lm.group(1).upper().split())
+    return handle, ("ENCRYPT" in flags)
 
 
-def _tune_ble_active_conn(peer_addr, trigger="connect"):
+def _parse_le_handle(hcitool_con_out, peer_addr=""):
+    """Extract active LE connection handle from `hcitool con` output."""
+    handle, _encrypted = _parse_le_conn(hcitool_con_out, peer_addr)
+    return handle
+
+
+def _tune_ble_active_conn(peer_addr, trigger="connect", require_encrypted=True):
     """Request relaxed BLE connection parameters from Central via `hcitool lecup`.
 
     Re-checks file capabilities on `hcitool` every invocation (bluez upgrades
-    reset capabilities). Treats ETIMEDOUT(110) as likely applied without retry.
+    reset capabilities). Skips unencrypted links (during initial SMP pairing)
+    and treats ETIMEDOUT(110) as likely applied without retry.
     """
     hcitool_bin = _find_sys_bin("hcitool")
     if not hcitool_bin:
@@ -325,9 +355,12 @@ def _tune_ble_active_conn(peer_addr, trigger="connect"):
             log("ble tune[%s]: hcitool con failed (%s)" % (trigger, detail))
         return False
 
-    handle = _parse_le_handle(con_out, peer_addr)
+    handle, is_encrypted = _parse_le_conn(con_out, peer_addr)
     if not handle:
         log("ble tune[%s]: no active LE handle found for %s" % (trigger, peer_addr or "?"))
+        return False
+    if require_encrypted and is_encrypted is False:
+        log("ble tune[%s]: handle=%s not yet encrypted; deferring lecup" % (trigger, handle))
         return False
 
     rc, out, err, timed_out = _run_sys_cmd(
@@ -871,6 +904,11 @@ class Advertisement(dbus.service.Object):
             "LocalName": dbus.String(name),
             "Appearance": dbus.UInt16(0x03C1),      # keyboard
             "Includes": dbus.Array(["tx-power"], signature="s"),
+            # Without explicit intervals, BlueZ/Linux defaults to 1280 ms, which
+            # makes Windows 10/11 LE Create Connection time out (0x8007048F) under
+            # 2.4 GHz Wi-Fi/BLE coexistence. Advertising stops 1 s after StartNotify.
+            "MinInterval": dbus.UInt32(BLE_ADV_MIN_INTERVAL_MS),
+            "MaxInterval": dbus.UInt32(BLE_ADV_MAX_INTERVAL_MS),
         }
         if discoverable:
             # With Type="peripheral", BlueZ always sets MGMT_ADV_FLAG_CONNECTABLE
@@ -880,6 +918,14 @@ class Advertisement(dbus.service.Object):
             # while leaving Classic BR/EDR Adapter1.Discoverable=False untouched.
             self._props["Discoverable"] = dbus.Boolean(True)
             self._props["DiscoverableTimeout"] = dbus.UInt16(0)
+
+    def drop_intervals(self):
+        changed = False
+        for k in ("MinInterval", "MaxInterval"):
+            if k in self._props:
+                del self._props[k]
+                changed = True
+        return changed
 
     def drop_discoverable(self):
         changed = False
@@ -1011,6 +1057,7 @@ class BtKeyboard(object):
         self._lecup_lock = threading.Lock()
         self._tuned_stages = set()   # (dbus_path, "connect" | "notify")
         self._conn_gen = {}          # dbus_path -> monotonic generation counter
+        self._tuned_ok_gen = {}      # dbus_path -> generation already tuned via lecup
         self.lock = threading.Lock()
         self.q = queue.Queue()
         self.leds = 0
@@ -1144,8 +1191,10 @@ class BtKeyboard(object):
         with self._tune_lock:
             if path is not None and stage is None:
                 self._conn_gen[path] = self._conn_gen.get(path, 0) + 1
+                self._tuned_ok_gen.pop(path, None)
             if path is None and stage is None:
                 self._tuned_stages.clear()
+                self._tuned_ok_gen.clear()
             else:
                 self._tuned_stages = {
                     item for item in self._tuned_stages
@@ -1153,13 +1202,14 @@ class BtKeyboard(object):
                 }
 
     def _schedule_ble_tune(self, path, trigger="connect", delay_s=0.0):
-        """Non-blocking `hcitool lecup` request on device connect and StartNotify."""
+        """Non-blocking `hcitool lecup` request after encrypted connect or StartNotify."""
         if not self._tune_enabled or not path:
             return
         with self._tune_lock:
             if trigger == "connect":
                 # Fresh connection: bump generation and clear stale markers for this peer
                 self._conn_gen[path] = self._conn_gen.get(path, 0) + 1
+                self._tuned_ok_gen.pop(path, None)
                 self._tuned_stages = {item for item in self._tuned_stages if item[0] != path}
             key = (path, trigger)
             if key in self._tuned_stages:
@@ -1178,15 +1228,23 @@ class BtKeyboard(object):
             if delay_s > 0.0:
                 time.sleep(delay_s)
             with self._lecup_lock:
-                # Abort cleanly if peer disconnected or reconnected while queued/waiting
+                # Abort cleanly if peer disconnected, reconnected, or was already tuned
                 with self._tune_lock:
                     if self._conn_gen.get(path, 0) != gen:
+                        return
+                    if self._tuned_ok_gen.get(path) == gen:
                         return
                 if path not in self.connected_paths:
                     return
                 if trigger == "notify" and not self._notify:
                     return
-                _tune_ble_active_conn(peer_addr, trigger=trigger)
+                dev_info = self.known_devices.get(path, {})
+                if self.pair_mode and not dev_info.get("paired"):
+                    return
+                if _tune_ble_active_conn(peer_addr, trigger=trigger, require_encrypted=True):
+                    with self._tune_lock:
+                        if self._conn_gen.get(path, 0) == gen:
+                            self._tuned_ok_gen[path] = gen
 
         threading.Thread(
             target=_worker,
@@ -1216,7 +1274,7 @@ class BtKeyboard(object):
     def _register_adv(self):
         if self.adv_registered:
             return
-        for _attempt in range(2):
+        for _attempt in range(3):
             loop = GLib.MainLoop()
             done = {}
 
@@ -1242,6 +1300,9 @@ class BtKeyboard(object):
             if "AlreadyExists" in done["err"]:
                 self.adv_registered = True
                 return
+            if self.adv.drop_intervals():
+                log("RegisterAdvertisement rejected MinInterval/MaxInterval (%s); retrying default interval" % done["err"])
+                continue
             if self.adv.drop_discoverable():
                 log("RegisterAdvertisement rejected Discoverable (%s); retrying without" % done["err"])
                 continue
@@ -1261,6 +1322,11 @@ class BtKeyboard(object):
             def _err(e):
                 msg = str(e)
                 if "AlreadyExists" in msg:
+                    return
+                if self.adv.drop_intervals():
+                    log("RegisterAdvertisement err (%s); retrying without MinInterval/MaxInterval" % msg)
+                    self.adv_registered = False
+                    self._ensure_adv(True)
                     return
                 if self.adv.drop_discoverable():
                     log("RegisterAdvertisement err (%s); retrying without Discoverable" % msg)
@@ -1605,7 +1671,7 @@ class BtKeyboard(object):
         notify_toast("SLOT %d CLEARED" % slot)
 
     def cleanup_slots(self):
-        """Guaranteed shutdown cleanup: stop LE adv and restore Blocked=False on all peers."""
+        """Guaranteed shutdown cleanup: stop LE adv, disconnect peers, restore Blocked=False."""
         self._cancel_settle_timer()
         self._unblock_all_temp()
         if self.adv_registered:
@@ -1614,6 +1680,19 @@ class BtKeyboard(object):
                 self.adv_mgr.UnregisterAdvertisement(dbus.ObjectPath(ADV_PATH))
             except Exception:
                 pass
+        # Disconnect active peers BEFORE UnregisterApplication removes 0x1812 from
+        # BlueZ's GATT DB; otherwise BlueZ sends GATT Service Changed while Windows
+        # is still connected, causing BthLEHid.sys to unload and stop auto-reconnecting.
+        active_paths = list(self.connected_paths.keys())
+        self.connected_paths.clear()
+        for p in active_paths:
+            try:
+                dev = dbus.Interface(self.bus.get_object(BLUEZ, p), "org.bluez.Device1")
+                dev.Disconnect()
+            except Exception:
+                pass
+        if active_paths:
+            time.sleep(0.15)
 
     # -- device tracking -------------------------------------------------
     def _watch_devices(self):
@@ -1752,7 +1831,9 @@ class BtKeyboard(object):
                     return
                 self.connected_paths[path] = name
                 self._on_target_paired_connected(path, info)
-                self._schedule_ble_tune(path, trigger="connect")
+                # Do NOT run hcitool lecup during initial pairing: an unencrypted
+                # LL_CONNECTION_PARAM_REQ can collide with SMP/MTU handshake on
+                # Windows 10/11 (reason 0 / ENOSYS). lecup runs after StartNotify.
             else:
                 if target and target["path"] != path:
                     log("disconnecting non-target peer %s (active slot %d is %s)" % (
@@ -1760,7 +1841,9 @@ class BtKeyboard(object):
                     self._dev_disconnect_async(path)
                     return
                 self.connected_paths[path] = name
-                self._schedule_ble_tune(path, trigger="connect")
+                if info.get("paired"):
+                    self._schedule_ble_tune(
+                        path, trigger="connect", delay_s=BLE_LECUP_CONNECT_DELAY_S)
                 if target is None:
                     self._on_target_paired_connected(path, info)
                 else:
@@ -1798,10 +1881,12 @@ class BtKeyboard(object):
             target = self.slots.get(self.active_slot)
             if target and target["path"] in self.connected_paths:
                 self._schedule_adv_settle(1000)
-                self._schedule_ble_tune(target["path"], trigger="notify", delay_s=0.6)
+                self._schedule_ble_tune(
+                    target["path"], trigger="notify", delay_s=BLE_LECUP_NOTIFY_DELAY_S)
             elif self.connected_paths:
                 first_path = next(iter(self.connected_paths.keys()))
-                self._schedule_ble_tune(first_path, trigger="notify", delay_s=0.6)
+                self._schedule_ble_tune(
+                    first_path, trigger="notify", delay_s=BLE_LECUP_NOTIFY_DELAY_S)
         else:
             # HID notifications stopped -> keep LE advertising ON so target host can resubscribe
             self._clear_ble_tune_state(stage="notify")

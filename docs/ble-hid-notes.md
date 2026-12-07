@@ -33,22 +33,29 @@
    但配对连接后 iOS 会读取 BlueZ `Adapter1.Alias` 提供的 GAP `0x2A00` 名称；若适配器此前被设过旧 Alias
    （如 `CPZ Keyboard`），重启 App 后手机名就会翻回旧名。`_power_on()` 现已把 `Adapter1.Alias` 同步为
    `self.name`（默认 `CPZ Cat`）；iOS 端还需「忽略此设备」后重配一次才能清掉本地缓存。
-8. **Windows 10/11 发现 BLE 外设必须带 `LE General Discoverable` 标志（`0x02`）**：
+8. **Windows 10/11 发现与建链要求 `LE General Discoverable`（`0x02`）+ 快速广播间隔（20–40 ms）**：
    因为我们把经典蓝牙 `Adapter1.Discoverable` 固定为 `False`，BlueZ 默认不会在 LE 广播 AD Flags 中置位
    `0x02`——iOS 仍会显示，但 Windows 会直接过滤掉。在 `LEAdvertisement1` 上显式设置 `Discoverable=True`
-   与 `DiscoverableTimeout=0` 只置位 LE 标志，不会打开经典蓝牙广播。
-9. **为什么连接期间不保留第二条可连接广播实例**：虽然 CM0 BlueZ 报 `SupportedInstances=4`，但所有实例共享
+   与 `DiscoverableTimeout=0` 只置位 LE 标志（`Type="peripheral"` 下 BlueZ 始终发可连接 `ADV_IND`，不会打开经典蓝牙）。
+   同时 BlueZ 未指定 `MinInterval`/`MaxInterval` 时默认 `1280 ms`，在 2.4 GHz Wi-Fi 共存下 Windows 8 秒仅能收到 1–2 包，
+   极易在建链阶段超时报 `0x8007048F`（"请尝试重新连接设备"）；显式设 `MinInterval=20`、`MaxInterval=40`（ms）后
+   8 秒收包提升约 20×，首包 ~240 ms，且 `StartNotify` 1 秒后自动停广播不影响功耗。
+9. **退出时先 `Device1.Disconnect()` 再 `UnregisterApplication`**：若已连着 Windows 直接注销 `0x1812`，
+   BlueZ 会发 GATT `Service Changed` 通知服务已消失，导致 Windows 卸载 `BthLEHid.sys` 后下次启动不再自动回连；
+   `cleanup_slots()` 现已先断开活动主机再注销 GATT，Windows 下次启动约 4 秒自动回连。
+10. **为什么连接期间不保留第二条可连接广播实例**：虽然 CM0 BlueZ 报 `SupportedInstances=4`，但所有实例共享
    同一公有 MAC 与同一套 `GattCharacteristic1`（`PropertiesChanged` 会群发给所有已连主机），且已配对的另一台
    主机会在后台反复自动连上又被踢掉形成死循环。因此保持单连接策略，配对新主机前通过 `Alt+P` / 空槽 `Alt+2/3`
    先断旧并临时屏蔽旧槽位，再开放广播。
-10. **2.4 GHz Wi-Fi/BLE 共存与 Peripheral 连接参数更新（`hcitool lecup`）**：Broadcom/Cypress 芯片在
+11. **2.4 GHz Wi-Fi/BLE 共存与 Peripheral 连接参数更新（`hcitool lecup`）**：Broadcom/Cypress 芯片在
     `brcmfmac` 开启 Wi-Fi 省电（尤其同连同一台 iPhone 2.4 GHz 热点）时容易出现 ACL 截断，而初始紧参数
     （`latency=0`、`supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连。CPZ 是 BLE Peripheral，
     `btmgmt set-sysconfig` 仅影响作为 Central 主动建链的默认偏好，对本场景无效；真正生效的是对活动 LE 句柄发
-    `hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600` 向 Central（iPhone）发起参数更新请求
-    （实测 iPhone 接受为 45 ms / latency 4 / 6000 ms）。`cpzbtkbd.py` 在 `connected`、`StartNotify` 及每次重连后
-    自动发送（`ETIMEDOUT(110)` 视为可能已生效不重试；每次均用 `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`，
-    防 `bluez` 升级重置 capability 后静默失效；`CPZ_BT_TUNE=0` 可关闭）。
+    `hcitool lecup --handle <H> --min 24 --max 40 --latency 4 --timeout 600` 向 Central（iPhone/Windows）发起参数更新请求
+    （实测 iPhone 接受为 45 ms / latency 4 / 6000 ms）。`cpzbtkbd.py` 仅在链路**已配对且加密**（`hcitool con` 含 `ENCRYPT`）后，
+    于已配对重连 +1.5 s 或首次配对 `StartNotify` +1.5 s 触发且同一连接周期去重只发一次，避免未加密配对阶段与 SMP/MTU
+    握手碰撞导致 Windows `reason 0 / Function not implemented (38)` 断联（`ETIMEDOUT(110)` 视为可能已生效不重试；
+    每次均用 `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`；`CPZ_BT_TUNE=0` 可关闭）。
 
 ## 渲染侧的两个约束
 
