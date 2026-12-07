@@ -8,7 +8,7 @@
 - 输入来自 evdev（`/dev/input/cardputer-zero-internal`，`tca8418c` 三层键位），
   不是终端 stdin；`Alt+` 组合在本地消费掉，其余照常发 HID
 - Report Map：标准 6 键 + 修饰键，Report ID = 1，8 字节（modifiers, 0, key1..key6）
-- 每个字符发「按下 + 10 ms 抬起」两帧（无长按重复）
+- 每个字符发「按下 + 22 ms 保持 + 抬起 + 18 ms 间隔」两帧（无长按重复），避开 15 ms BLE 连接间隔内的同帧碰撞与 Windows `BthLEHid` 丢键
 - 特性：`2A4A` HID Info、`2A4B` Report Map、`2A4C` Control Point、`2A4D` Report(in/out)、
   `2A4E` Protocol Mode、`2A22/2A32` Boot Report；全部带 `encrypt-*` 权限
 - 广播：`LocalName=CPZ Cat`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`、`Discoverable=True`（仅 LE 标志，不影响经典蓝牙 `Adapter1.Discoverable=False`）；同时在 `_power_on()` 同步设置 `Adapter1.Alias=CPZ Cat`（GAP `0x2A00` Device Name）
@@ -46,19 +46,26 @@
 9. **退出时先 `Device1.Disconnect()` 再 `UnregisterApplication`**：若已连着 Windows 直接注销 `0x1812`，
    BlueZ 会发 GATT `Service Changed` 通知服务已消失，导致 Windows 卸载 `BthLEHid.sys` 后下次启动不再自动回连；
    `cleanup_slots()` 现已先断开活动主机再注销 GATT，Windows 下次启动约 4 秒自动回连。
-10. **为什么连接期间不保留第二条可连接广播实例**：虽然 CM0 BlueZ 报 `SupportedInstances=4`，但所有实例共享
+10. **为什么连接期间不保留第二条可连接广播实例，且活动期间保持非活动槽位 `Blocked=True`**：虽然 CM0 BlueZ 报 `SupportedInstances=4`，但所有实例共享
    同一公有 MAC 与同一套 `GattCharacteristic1`（`PropertiesChanged` 会群发给所有已连主机），且已配对的另一台
-   主机会在后台反复自动连上又被踢掉形成死循环。因此保持单连接策略，配对新主机前通过 `Alt+P` / 空槽 `Alt+2/3`
-   先断旧并临时屏蔽旧槽位，再开放广播。
+   主机会在后台反复自动连上又被踢掉形成死循环。同时若在切槽连上新主机 1 秒后就解封旧槽位的双模手机（如 iPhone），
+   BlueZ/WirePlumber 会立刻探测旧手机的 Classic Audio（A2DP/HFP）并抢占同一块 2.4 GHz 射频，导致切到电脑后前 5–10 秒
+   GATT/打字发卡。因此保持单连接策略，非活动槽位在整个使用期间保持临时 `Blocked=True`，仅在 `switch_slot()`、
+   `forget_active_slot()` 与退出时的 `cleanup_slots()` 解封（异常断电时由 `_init_slots()` 启动自愈）。
 11. **2.4 GHz Wi-Fi/BLE 共存与 Peripheral 连接参数更新（`hcitool lecup`）**：Broadcom/Cypress 芯片在
     `brcmfmac` 开启 Wi-Fi 省电（尤其同连同一台 iPhone 2.4 GHz 热点）时容易出现 ACL 截断，而初始短超时
-    （如 `supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连。CPZ 是 BLE Peripheral，
-    `btmgmt set-sysconfig` 仅影响作为 Central 主动建链的默认偏好，对本场景无效；真正生效的是对活动 LE 句柄发
-    `hcitool lecup --handle <H> --min 12 --max 24 --latency 0 --timeout 600` 向 Central（iPhone/Windows）发起低延迟高容忍参数更新
-    （15–30 ms 间隔满足 Apple `min+15ms<=max`、零跳帧避免 PC 打字迟滞、6000 ms 超时在商店默认开着 Wi-Fi 省电时也能抗丢包不断联）。`cpzbtkbd.py` 仅在链路**已配对且加密**（`hcitool con` 含 `ENCRYPT`）后，
-    于已配对重连 +1.5 s 或首次配对 `StartNotify` +1.5 s 触发且同一连接周期去重只发一次，避免未加密配对阶段与 SMP/MTU
-    握手碰撞导致 Windows `reason 0 / Function not implemented (38)` 断联（`ETIMEDOUT(110)` 视为可能已生效不重试；
-    每次均用 `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`；`CPZ_BT_TUNE=0` 可关闭）。
+    （如 `supervision_timeout=42` / 420 ms）会瞬间判链丢失并秒级自愈重连；另外 Windows `BthLEHid.sys` 会在
+    `StartNotify` 后约 1.5 s 主动发 `LE Remote Connection Parameter Request` 把链路覆盖回 `45 ms / latency=4`
+    （有效唤醒 225 ms），配合过短的 12 ms 按下脉冲和 4 ms 键间间隔极易在快打时导致同连接事件挤压与丢键。
+    CPZ 是 BLE Peripheral，`btmgmt set-sysconfig` 仅影响 Central 侧，真正生效的是对活动 LE 句柄发
+    `hcitool lecup --handle <H> --min 12 --max 12 --latency 0 --timeout 600`（若 Central 拒绝 `min==max` 自动回退
+    `--max 24`）向 Central（iPhone/Windows）请求 `15 ms / latency=0 / 6000 ms` 低延迟高容忍参数：
+    - 仅在 `StartNotify` 完成后延迟 `4.0 s`（或重连且 `StartNotify` 已缓存时延迟 `5.0 s`，轮询等待 `ENCRYPT` 最多 6 s）触发，
+      彻底避开 Windows GATT 发现期（避免 `Instant Passed 0x28 / ENOSYS 38` 断链），并在 Windows `BthLEHid` 的
+      `45 ms / lat=4` 覆盖之后将其拉回 `15 ms / lat=0`，实测空口延迟从 80–126 ms 降至 19–44 ms；
+    - 发送线程通过 `GLib.idle_add` 回到主循环发 `PropertiesChanged`，并采用 `22 ms` 按下保持 + `18 ms` 抬起间隔（~25 键/秒），
+      确保按下、抬起、下一键落在不同的 15 ms BLE 连接事件中（`ETIMEDOUT(110)` 视为可能已生效不重试；每次均用
+      `getcap` 实时校验 `cap_net_admin,cap_net_raw+ep`；`CPZ_BT_TUNE=0` 可关闭）。
 
 ## 渲染侧的两个约束
 

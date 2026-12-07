@@ -162,22 +162,29 @@ AGENT_PATH = APP_PATH + "/agent"
 # ---------------------------------------------------- BLE & Wi-Fi radio tuning
 # On Raspberry Pi CM0 (Broadcom/Cypress 2.4 GHz Wi-Fi/BLE combo), hosts such as
 # iPhone initially negotiate a short supervision timeout (e.g. 420 ms) that
-# drops under 2.4 GHz Wi-Fi/BLE coexistence jitter. As a BLE Peripheral, CPZ
-# requests low-latency, high-tolerance parameters from the Central via
-# `hcitool lecup` (min=12/15ms, max=24/30ms, latency=0, timeout=600/6s) once
-# per encrypted connection: 15-30 ms + latency=0 keeps typing snappy on both
-# Windows and iOS (satisfies Apple BLE min+15ms<=max), while timeout=6000 ms
-# prevents drops even when Store users leave Wi-Fi power_save enabled.
+# drops under 2.4 GHz Wi-Fi/BLE coexistence jitter, while Windows BthLEHid.sys
+# actively overrides the link back to 45 ms / latency=4 (~225 ms wake delay)
+# ~1.5 s after StartNotify. As a BLE Peripheral, CPZ requests low-latency,
+# high-tolerance parameters via `hcitool lecup` (min=12/15ms, max=12/15ms with
+# max=24/30ms fallback, latency=0, timeout=600/6s) AFTER GATT discovery,
+# StartNotify, LE advertising OFF, and Windows's BthLEHid parameter request
+# have all settled (~4.0 s after StartNotify, or ~5.0 s after cached reconnect
+# when StartNotify is already True). Never firing lecup mid-discovery prevents
+# Instant Passed (0x28 / ENOSYS 38) drops on Windows 10/11.
 # Requires one-time file capabilities on hcitool (no root app needed):
 #   sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool
 # Controlled by env CPZ_BT_TUNE: set to "0"/"off"/"false" to disable tuning.
-BLE_CONN_MIN_INTERVAL = 12     # 15 ms (units of 1.25 ms; Apple BLE HID min)
-BLE_CONN_MAX_INTERVAL = 24     # 30 ms (units of 1.25 ms; min + 15 ms <= max)
+BLE_CONN_MIN_INTERVAL = 12     # 15 ms (units of 1.25 ms; Apple BLE HID compliant)
+BLE_CONN_MAX_INTERVAL = 12     # 15 ms (keeps Windows at 15 ms instead of 30 ms)
+BLE_CONN_FALLBACK_MAX = 24     # 30 ms fallback if a Central rejects min == max
 BLE_CONN_LATENCY = 0           # 0 skipped events for crisp low-latency typing
 BLE_SUPERVISION_TIMEOUT = 600  # 6000 ms = 6 s (units of 10 ms)
 BLE_LECUP_TIMEOUT_S = 8.0      # hcitool cmd_lecup waits up to 5000 ms internally
-BLE_LECUP_CONNECT_DELAY_S = 1.5  # settle delay after paired reconnect (encryption + MTU)
-BLE_LECUP_NOTIFY_DELAY_S = 1.5   # settle delay after StartNotify (HID Report Map reads)
+BLE_LECUP_CONNECT_DELAY_S = 5.0  # cached reconnect delay (only when StartNotify already True)
+BLE_LECUP_NOTIFY_DELAY_S = 4.0   # post-StartNotify delay (beats Windows 45ms/lat=4 override)
+BLE_LECUP_ENC_WAIT_S = 6.0       # poll up to 6 s for ENCRYPT before giving up
+BLE_KEY_HOLD_S = 0.022           # 22 ms press hold (> 15 ms BLE interval -> distinct events)
+BLE_KEY_GAP_S = 0.018            # 18 ms post-release gap (prevents release/press collision)
 BLE_ADV_MIN_INTERVAL_MS = 20   # 20 ms fast-connectable HID advertising (BlueZ default is 1280 ms)
 BLE_ADV_MAX_INTERVAL_MS = 40   # 40 ms max interval for fast Windows/iOS discovery & reconnect
 HCITOOL_SETCAP_CMD = "sudo setcap cap_net_admin,cap_net_raw+ep /usr/bin/hcitool"
@@ -337,12 +344,14 @@ def _parse_le_handle(hcitool_con_out, peer_addr=""):
     return handle
 
 
-def _tune_ble_active_conn(peer_addr, trigger="connect", require_encrypted=True):
-    """Request relaxed BLE connection parameters from Central via `hcitool lecup`.
+def _tune_ble_active_conn(peer_addr, trigger="connect", require_encrypted=True, abort_fn=None):
+    """Request low-latency BLE connection parameters from Central via `hcitool lecup`.
 
     Re-checks file capabilities on `hcitool` every invocation (bluez upgrades
-    reset capabilities). Skips unencrypted links (during initial SMP pairing)
-    and treats ETIMEDOUT(110) as likely applied without retry.
+    reset capabilities). Polls briefly for ENCRYPT instead of giving up when
+    re-encryption takes >1.5 s, retries once on transient LMP collisions, and
+    falls back from min=max=12 (15 ms) to min=12..max=24 (15-30 ms) if a
+    Central rejects min == max. Treats ETIMEDOUT(110) as likely applied.
     """
     hcitool_bin = _find_sys_bin("hcitool")
     if not hcitool_bin:
@@ -355,55 +364,100 @@ def _tune_ble_active_conn(peer_addr, trigger="connect", require_encrypted=True):
             trigger, hcitool_bin, cap_info, HCITOOL_SETCAP_CMD))
         return False
 
-    rc, con_out, con_err, _to = _run_sys_cmd([hcitool_bin, "con"], timeout=2.0)
-    if rc != 0:
-        detail = (con_err or con_out or ("rc=%d" % rc)).splitlines()[0][:120]
+    def _aborted():
+        return bool(abort_fn and abort_fn())
+
+    def _sleep_abortable(sec):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            if _aborted():
+                return True
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+        return _aborted()
+
+    def _find_encrypted_handle(wait_s):
+        deadline = time.monotonic() + wait_s
+        last_handle = None
+        last_unenc = False
+        while True:
+            if _aborted():
+                return None, "aborted"
+            rc, con_out, con_err, _to = _run_sys_cmd([hcitool_bin, "con"], timeout=2.0)
+            if rc != 0:
+                detail = (con_err or con_out or ("rc=%d" % rc)).splitlines()[0][:120]
+                if _is_perm_error(detail):
+                    log("ble tune[%s]: hcitool con no permission (%s); suggest: %s" % (
+                        trigger, detail, HCITOOL_SETCAP_CMD))
+                else:
+                    log("ble tune[%s]: hcitool con failed (%s)" % (trigger, detail))
+                return None, "error"
+            handle, is_encrypted = _parse_le_conn(con_out, peer_addr)
+            if handle:
+                last_handle = handle
+                if (not require_encrypted) or (is_encrypted is not False):
+                    return handle, "ok"
+                last_unenc = True
+            if time.monotonic() >= deadline:
+                if last_handle and last_unenc:
+                    log("ble tune[%s]: handle=%s still unencrypted after %.1fs; deferring lecup" % (
+                        trigger, last_handle, wait_s))
+                else:
+                    log("ble tune[%s]: no active LE handle found for %s" % (trigger, peer_addr or "?"))
+                return None, "defer"
+            if _sleep_abortable(0.4):
+                return None, "aborted"
+
+    handle, status = _find_encrypted_handle(BLE_LECUP_ENC_WAIT_S)
+    if status != "ok" or not handle:
+        return False
+
+    attempts = [
+        (BLE_CONN_MIN_INTERVAL, BLE_CONN_MAX_INTERVAL),
+        (BLE_CONN_MIN_INTERVAL, BLE_CONN_MAX_INTERVAL),
+        (BLE_CONN_MIN_INTERVAL, BLE_CONN_FALLBACK_MAX),
+    ]
+    for idx, (min_iv, max_iv) in enumerate(attempts):
+        if idx > 0:
+            if _sleep_abortable(1.5 if idx == 1 else 1.0):
+                return False
+            handle, status = _find_encrypted_handle(1.0)
+            if status != "ok" or not handle:
+                return False
+        rc, out, err, timed_out = _run_sys_cmd(
+            [
+                hcitool_bin, "lecup",
+                "--handle", str(handle),
+                "--min", str(min_iv),
+                "--max", str(max_iv),
+                "--latency", str(BLE_CONN_LATENCY),
+                "--timeout", str(BLE_SUPERVISION_TIMEOUT),
+            ],
+            timeout=BLE_LECUP_TIMEOUT_S,
+        )
+        if rc == 0:
+            log("ble tune[%s]: hcitool lecup handle=%s ok (min=%d max=%d lat=%d timeout=%d)" % (
+                trigger, handle, min_iv, max_iv, BLE_CONN_LATENCY, BLE_SUPERVISION_TIMEOUT))
+            return True
+
+        detail = (err or out or ("rc=%d" % rc)).splitlines()[0][:120]
+        if _is_lecup_timeout(rc, detail, timed_out):
+            # hcitool lecup commonly returns ETIMEDOUT(110) when it misses the HCI
+            # Command Complete event even though the Central accepted the update.
+            # Do NOT retry to avoid spamming the Central with repeated L2CAP requests.
+            log("ble tune[%s]: hcitool lecup handle=%s timed out (110); likely applied, not retrying (%s)" % (
+                trigger, handle, detail))
+            return True
+
         if _is_perm_error(detail):
-            log("ble tune[%s]: hcitool con no permission (%s); suggest: %s" % (
-                trigger, detail, HCITOOL_SETCAP_CMD))
+            log("ble tune[%s]: hcitool lecup handle=%s no permission (%s); suggest: %s" % (
+                trigger, handle, detail, HCITOOL_SETCAP_CMD))
+            return False
+
+        if idx < len(attempts) - 1:
+            log("ble tune[%s]: hcitool lecup handle=%s attempt %d (min=%d max=%d) failed (%s); retrying" % (
+                trigger, handle, idx + 1, min_iv, max_iv, detail))
         else:
-            log("ble tune[%s]: hcitool con failed (%s)" % (trigger, detail))
-        return False
-
-    handle, is_encrypted = _parse_le_conn(con_out, peer_addr)
-    if not handle:
-        log("ble tune[%s]: no active LE handle found for %s" % (trigger, peer_addr or "?"))
-        return False
-    if require_encrypted and is_encrypted is False:
-        log("ble tune[%s]: handle=%s not yet encrypted; deferring lecup" % (trigger, handle))
-        return False
-
-    rc, out, err, timed_out = _run_sys_cmd(
-        [
-            hcitool_bin, "lecup",
-            "--handle", str(handle),
-            "--min", str(BLE_CONN_MIN_INTERVAL),
-            "--max", str(BLE_CONN_MAX_INTERVAL),
-            "--latency", str(BLE_CONN_LATENCY),
-            "--timeout", str(BLE_SUPERVISION_TIMEOUT),
-        ],
-        timeout=BLE_LECUP_TIMEOUT_S,
-    )
-    if rc == 0:
-        log("ble tune[%s]: hcitool lecup handle=%s ok (min=%d max=%d lat=%d timeout=%d)" % (
-            trigger, handle, BLE_CONN_MIN_INTERVAL, BLE_CONN_MAX_INTERVAL,
-            BLE_CONN_LATENCY, BLE_SUPERVISION_TIMEOUT))
-        return True
-
-    detail = (err or out or ("rc=%d" % rc)).splitlines()[0][:120]
-    if _is_lecup_timeout(rc, detail, timed_out):
-        # hcitool lecup commonly returns ETIMEDOUT(110) when it misses the HCI
-        # Command Complete event even though the Central accepted the update.
-        # Do NOT retry to avoid spamming the Central with repeated L2CAP requests.
-        log("ble tune[%s]: hcitool lecup handle=%s timed out (110); likely applied, not retrying (%s)" % (
-            trigger, handle, detail))
-        return True
-
-    if _is_perm_error(detail):
-        log("ble tune[%s]: hcitool lecup handle=%s no permission (%s); suggest: %s" % (
-            trigger, handle, detail, HCITOOL_SETCAP_CMD))
-    else:
-        log("ble tune[%s]: hcitool lecup handle=%s failed (%s)" % (trigger, handle, detail))
+            log("ble tune[%s]: hcitool lecup handle=%s failed (%s)" % (trigger, handle, detail))
     return False
 
 # ---------------------------------------------------------------- HID report
@@ -1222,7 +1276,13 @@ class BtKeyboard(object):
                 }
 
     def _schedule_ble_tune(self, path, trigger="connect", delay_s=0.0):
-        """Non-blocking `hcitool lecup` request after encrypted connect or StartNotify."""
+        """Non-blocking `hcitool lecup` once GATT discovery, StartNotify & BthLEHid settle.
+
+        Never runs before StartNotify completes (avoids Instant Passed 0x28 / ENOSYS 38
+        drops during Windows GATT discovery). Waits ~4 s after StartNotify (or ~5 s after
+        cached reconnect when StartNotify is already True) so Windows BthLEHid.sys's
+        45 ms / latency=4 request completes first and is cleanly overridden to 15 ms / lat=0.
+        """
         if not self._tune_enabled or not path:
             return
         with self._tune_lock:
@@ -1244,24 +1304,36 @@ class BtKeyboard(object):
         elif "/dev_" in path:
             peer_addr = path.rsplit("/dev_", 1)[-1].replace("_", ":")
 
+        def _is_stale():
+            with self._tune_lock:
+                if self._conn_gen.get(path, 0) != gen:
+                    return True
+                if self._tuned_ok_gen.get(path) == gen:
+                    return True
+                if trigger == "connect" and (path, "notify") in self._tuned_stages:
+                    return True
+            if path not in self.connected_paths:
+                return True
+            if not self._notify:
+                return True
+            return False
+
         def _worker():
             if delay_s > 0.0:
-                time.sleep(delay_s)
+                end = time.monotonic() + delay_s
+                while time.monotonic() < end:
+                    if _is_stale():
+                        return
+                    time.sleep(min(0.25, max(0.0, end - time.monotonic())))
             with self._lecup_lock:
-                # Abort cleanly if peer disconnected, reconnected, or was already tuned
-                with self._tune_lock:
-                    if self._conn_gen.get(path, 0) != gen:
-                        return
-                    if self._tuned_ok_gen.get(path) == gen:
-                        return
-                if path not in self.connected_paths:
-                    return
-                if trigger == "notify" and not self._notify:
+                if _is_stale():
                     return
                 dev_info = self.known_devices.get(path, {})
                 if self.pair_mode and not dev_info.get("paired"):
                     return
-                if _tune_ble_active_conn(peer_addr, trigger=trigger, require_encrypted=True):
+                ok = _tune_ble_active_conn(
+                    peer_addr, trigger=trigger, require_encrypted=True, abort_fn=_is_stale)
+                if ok:
                     with self._tune_lock:
                         if self._conn_gen.get(path, 0) == gen:
                             self._tuned_ok_gen[path] = gen
@@ -1474,7 +1546,11 @@ class BtKeyboard(object):
             # turn True on Classic BR/EDR Audio long before BLE HOGP subscribes to 0x1812.
             if tpath in self.connected_paths and self._notify:
                 self._ensure_adv(False)
-                self._unblock_all_temp()
+                # Keep inactive slots temporarily Blocked=True while this slot is active:
+                # unblocking an idle dual-mode phone here triggers immediate BlueZ/WirePlumber
+                # Classic Audio (A2DP/HFP) probing on the shared 2.4 GHz radio, causing ~5-10s
+                # of GATT/typing lag right after switching hosts. Inactive slots are restored
+                # on switch_slot(), forget_active_slot(), and cleanup_slots().
                 self._render()
             return False
 
@@ -1549,8 +1625,13 @@ class BtKeyboard(object):
                         break
             self.pair_mode = False
             self._save_slots_file()
-            # Keep BLE clean: disconnect any extra simultaneously connected peer.
+            # Keep BLE clean: block inactive slots and disconnect any extra peers so
+            # idle dual-mode phones do not probe/contend on the shared 2.4 GHz radio.
+            for i in range(1, NUM_SLOTS + 1):
+                if i != self.active_slot and self.slots[i] and self.slots[i]["path"] != first_path:
+                    self._block_temp(self.slots[i]["path"])
             for p in connected_now[1:]:
+                self._block_temp(p)
                 self._dev_disconnect_async(p)
             # ALWAYS keep LE advertising ON at startup until HID StartNotify fires!
             # If the phone was already linked over Classic Audio/stale GATT before launch
@@ -1701,7 +1782,6 @@ class BtKeyboard(object):
     def cleanup_slots(self):
         """Guaranteed shutdown cleanup: stop LE adv, disconnect peers, restore Blocked=False."""
         self._cancel_settle_timer()
-        self._unblock_all_temp()
         if self.adv_registered:
             self.adv_registered = False
             try:
@@ -1721,6 +1801,8 @@ class BtKeyboard(object):
                 pass
         if active_paths:
             time.sleep(0.15)
+        # Restore Blocked=False after teardown so no idle peer sneaks in mid-shutdown.
+        self._unblock_all_temp()
 
     # -- device tracking -------------------------------------------------
     def _watch_devices(self):
@@ -1869,9 +1951,15 @@ class BtKeyboard(object):
                     self._dev_disconnect_async(path)
                     return
                 self.connected_paths[path] = name
-                if info.get("paired"):
+                if info.get("paired") and self._notify:
+                    # Only schedule on connect when StartNotify is already cached (slot switch /
+                    # reconnect). On fresh launch (self._notify=False), wait for StartNotify so
+                    # lecup never collides with Windows GATT Service Changed discovery.
                     self._schedule_ble_tune(
                         path, trigger="connect", delay_s=BLE_LECUP_CONNECT_DELAY_S)
+                else:
+                    # Still bump generation on fresh connect so any stale worker exits.
+                    self._clear_ble_tune_state(path=path)
                 if target is None:
                     self._on_target_paired_connected(path, info)
                 else:
@@ -1939,6 +2027,20 @@ class BtKeyboard(object):
         if self.boot_mode:
             self.boot.send(bytes([mods, 0] + list(keys) + [0] * (6 - len(keys))))
 
+    def _send_raw_sync(self, mods, keys):
+        """Marshal D-Bus PropertiesChanged onto the GLib main loop thread."""
+        done = threading.Event()
+
+        def _dispatch():
+            try:
+                self._send_raw(mods, keys)
+            finally:
+                done.set()
+            return False
+
+        GLib.idle_add(_dispatch, priority=GLib.PRIORITY_HIGH)
+        done.wait(0.25)
+
     def key(self, mods, usage):
         self.q.put((mods, usage))
         notify_ui(mods, usage)
@@ -1951,9 +2053,9 @@ class BtKeyboard(object):
             mods, usage = item
             log("key mods=%02x usage=%02x queue=%d" % (mods, usage, self.q.qsize()))
             if usage:
-                self._send_raw(mods, [usage])
-                time.sleep(0.012)
-            self._send_raw(0, [])
+                self._send_raw_sync(mods, [usage])
+                time.sleep(BLE_KEY_HOLD_S)
+            self._send_raw_sync(0, [])
             with self.lock:
                 self.sent += 1
                 if usage:
@@ -1963,7 +2065,7 @@ class BtKeyboard(object):
                     self.last.append(ch or "?")
                     self.last = self.last[-10:]
             self._render()
-            time.sleep(0.004)
+            time.sleep(BLE_KEY_GAP_S)
 
     # -- screen ----------------------------------------------------------
     def _render(self):
@@ -2183,6 +2285,7 @@ def main():
     _QUIET[0] = args.quiet
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    dbus.mainloop.glib.threads_init()
 
     try:
         kb = BtKeyboard(name=args.name, quiet=args.quiet)
@@ -2211,6 +2314,7 @@ def main():
             return
         state["stop"] = True
         log("shutdown: %s" % reason)
+        kb.q.put(None)
         notify_exit_hold(0, 0)
         try:
             kb.cleanup_slots()
