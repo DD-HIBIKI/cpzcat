@@ -7,11 +7,11 @@
 ## 1. 硬件功能实测门禁（Blocking Gates）
 
 - [ ] **多设备切换实测**
-  - 在真实 CPZ 上配对至少 2 台不同主机（如手机 + 电脑/平板）到槽位 `[1]` / `[2]`（或 `[3]`）。
+  - 先在旧手机上「忽略设备」后重配一次，确认配对时与重启 App 后设备名始终为 `CPZ Cat`（不再翻回 `CPZ Keyboard`）。
+  - 在已连第 1 台设备（槽位 `[1]`）的状态下按 **`Alt+P`**（或空槽 **`Alt+2`**），确认旧主机立刻断开、HUD 亮青灯 `PAIR..`，再在 Windows PC（或第 2 台主机）蓝牙里搜索并配对 **`CPZ Cat`**（Windows 11 若默认发现未显示，请将蓝牙设备发现设为「高级」）。
   - 验证 `Alt+1` / `Alt+2` / `Alt+3` 通道切换：切走时旧设备立即断开且不会抢连，按键绝不串发到非目标主机；连上新目标并收到 `StartNotify` 后 HUD 显示绿灯 `BLE OK` 与对应槽位号。
-  - 验证 `Alt+P` 配对新设备（优先自动选中空槽位，不覆盖已有通道）与 `Alt+Backspace` 解绑当前通道。
-  - 退出 CPZ Cat 后用 `bluetoothctl info <MAC>` 确认所有已配对设备均为 `Blocked: no`，无残留屏蔽状态。
-- [ ] **耳机插拔实测**
+  - 验证 `Alt+Backspace` 解绑当前通道；退出 CPZ Cat 后用 `bluetoothctl info <MAC>` 确认所有已配对设备均为 `Blocked: no`，无残留屏蔽状态。
+- [x] **耳机插拔实测**（已于真机验证通过）
   - 运行中实际插入 / 拔出 3.5 mm 耳机，确认硬件开关 `ES8389-Audio Headphones`（`EV_SW / SW_HEADPHONE_INSERT`）实时触发：2D 与 3D 模式下猫咪自动戴上 / 摘下 RGB 电竞耳机，HUD `HP` 徽章与 `HP: JACK IN` / `HP: JACK OUT` 提示同步更新。
   - 确认机械按键音（PipeWire `pw-cat` / ALSA）随 3.5 mm 插拔自动在扬声器与耳机间切换，无卡顿或无声；验证 `Alt+M` 静音与恢复状态持久化。
 

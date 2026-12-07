@@ -649,7 +649,7 @@ class Application(dbus.service.Object):
 class Advertisement(dbus.service.Object):
     IFACE = "org.bluez.LEAdvertisement1"
 
-    def __init__(self, bus, name):
+    def __init__(self, bus, name, discoverable=True):
         dbus.service.Object.__init__(self, bus, ADV_PATH)
         self._props = {
             "Type": dbus.String("peripheral"),
@@ -658,6 +658,20 @@ class Advertisement(dbus.service.Object):
             "Appearance": dbus.UInt16(0x03C1),      # keyboard
             "Includes": dbus.Array(["tx-power"], signature="s"),
         }
+        if discoverable:
+            # Sets LE AD Flag 0x02 (LE General Discoverable Mode) independently of
+            # Classic BR/EDR Adapter1.Discoverable=False; Windows 10/11 hides BLE
+            # peripherals that omit this flag even though iOS still displays them.
+            self._props["Discoverable"] = dbus.Boolean(True)
+            self._props["DiscoverableTimeout"] = dbus.UInt16(0)
+
+    def drop_discoverable(self):
+        changed = False
+        for k in ("Discoverable", "DiscoverableTimeout"):
+            if k in self._props:
+                del self._props[k]
+                changed = True
+        return changed
 
     @dbus.service.method(IFACE, in_signature="", out_signature="")
     def Release(self):
@@ -867,8 +881,15 @@ class BtKeyboard(object):
     def _power_on(self):
         # Discoverable stays off on purpose: that flag controls *classic*
         # BR/EDR visibility, and the phone would otherwise pair with the
-        # audio/HFP side of the adapter.  LE advertising is separate.
+        # audio/HFP side of the adapter.  LE advertising is separate (and sets
+        # its own LE-only Discoverable AD flag on LEAdvertisement1).
+        #
+        # Sync Adapter1.Alias to self.name so BlueZ's GAP 0x2A00 Device Name
+        # matches LEAdvertisement1.LocalName (single source of truth; prevents
+        # iOS from flipping back to a stale system alias like "CPZ Keyboard"
+        # after connecting/reconnecting).
         for k, v in (("Powered", dbus.Boolean(True)),
+                     ("Alias", dbus.String(self.name)),
                      ("Pairable", dbus.Boolean(True)),
                      ("PairableTimeout", dbus.UInt32(0)),
                      ("Discoverable", dbus.Boolean(False)),
@@ -900,29 +921,37 @@ class BtKeyboard(object):
     def _register_adv(self):
         if self.adv_registered:
             return
-        loop = GLib.MainLoop()
-        done = {}
+        for _attempt in range(2):
+            loop = GLib.MainLoop()
+            done = {}
 
-        def ok():
-            done["ok"] = True
-            loop.quit()
+            def ok():
+                done["ok"] = True
+                loop.quit()
 
-        def err(e):
-            done["err"] = str(e)
-            loop.quit()
+            def err(e):
+                done["err"] = str(e)
+                loop.quit()
 
-        self.adv_mgr.RegisterAdvertisement(
-            dbus.ObjectPath(ADV_PATH), {}, reply_handler=ok, error_handler=err)
-        GLib.timeout_add(5000, loop.quit)
-        loop.run()
-        if "err" in done:
+            self.adv_mgr.RegisterAdvertisement(
+                dbus.ObjectPath(ADV_PATH), {}, reply_handler=ok, error_handler=err)
+            GLib.timeout_add(5000, loop.quit)
+            loop.run()
+            if "ok" in done:
+                self.adv_registered = True
+                log("LE advertising ON")
+                return
+            if "err" not in done:
+                log("RegisterAdvertisement timed out")
+                return
             if "AlreadyExists" in done["err"]:
                 self.adv_registered = True
                 return
+            if self.adv.drop_discoverable():
+                log("RegisterAdvertisement rejected Discoverable (%s); retrying without" % done["err"])
+                continue
             log("RegisterAdvertisement failed: " + done["err"])
             return
-        self.adv_registered = True
-        log("LE advertising ON")
 
     def _ensure_adv(self, on):
         """Register or unregister LE advertisement asynchronously inside the main loop."""
@@ -935,9 +964,16 @@ class BtKeyboard(object):
                 log("LE advertising ON")
 
             def _err(e):
-                if "AlreadyExists" not in str(e):
+                msg = str(e)
+                if "AlreadyExists" in msg:
+                    return
+                if self.adv.drop_discoverable():
+                    log("RegisterAdvertisement err (%s); retrying without Discoverable" % msg)
                     self.adv_registered = False
-                    log("RegisterAdvertisement err: %s" % e)
+                    self._ensure_adv(True)
+                    return
+                self.adv_registered = False
+                log("RegisterAdvertisement err: %s" % msg)
 
             try:
                 self.adv_mgr.RegisterAdvertisement(

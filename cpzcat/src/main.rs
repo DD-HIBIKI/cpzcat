@@ -1157,7 +1157,7 @@ fn main() {
                         if !host.is_empty() && host != "-" {
                             hud_state.host = host;
                         } else if !connected {
-                            hud_state.host = "CPZ Keyboard".to_string();
+                            hud_state.host = "CPZ Cat".to_string();
                         }
                         if let Some(pk) = passkey {
                             if hud_state.passkey.as_deref() != Some(pk.as_str()) {

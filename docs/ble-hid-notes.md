@@ -11,8 +11,8 @@
 - 每个字符发「按下 + 10 ms 抬起」两帧（无长按重复）
 - 特性：`2A4A` HID Info、`2A4B` Report Map、`2A4C` Control Point、`2A4D` Report(in/out)、
   `2A4E` Protocol Mode、`2A22/2A32` Boot Report；全部带 `encrypt-*` 权限
-- 广播：`LocalName=CPZ Cat`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`
-- 多主机：最多 3 个通道槽位（`~/.config/cpzbtkbd_hosts.json`），切槽时先断开旧连接再连新目标
+- 广播：`LocalName=CPZ Cat`、`Appearance=0x03C1`、`ServiceUUIDs=[0x1812]`、`Discoverable=True`（仅 LE 标志，不影响经典蓝牙 `Adapter1.Discoverable=False`）；同时在 `_power_on()` 同步设置 `Adapter1.Alias=CPZ Cat`（GAP `0x2A00` Device Name）
+- 多主机：最多 3 个通道槽位（`~/.config/cpzbtkbd_hosts.json`）；主机连上并 `StartNotify` 后停广播防串键，按 `Alt+P` / 空槽 `Alt+2/3` 先断旧再开广播配对新主机
 - 日志：`/tmp/cpzbtkbd.log`（连接 / 订阅 / 每次按键），排障先看它
 
 ## 踩过的坑（改代码前先读）
@@ -29,6 +29,18 @@
 5. **单实例**（flock `/tmp/cpzbtkbd.lock`）：两个实例 = 两套同 UUID 的 HID 服务，
    iOS 订阅到旧句柄 → 收不到按键。
 6. BlueZ 句柄单调递增不复用：**App 重启后 iOS 可能还用旧缓存句柄**，重连一次手机蓝牙即可。
+7. **GAP `0x2A00` Device Name 与 `LocalName` 必须同源**：扫描时手机看的是 `LEAdvertisement1.LocalName`，
+   但配对连接后 iOS 会读取 BlueZ `Adapter1.Alias` 提供的 GAP `0x2A00` 名称；若适配器此前被设过旧 Alias
+   （如 `CPZ Keyboard`），重启 App 后手机名就会翻回旧名。`_power_on()` 现已把 `Adapter1.Alias` 同步为
+   `self.name`（默认 `CPZ Cat`）；iOS 端还需「忽略此设备」后重配一次才能清掉本地缓存。
+8. **Windows 10/11 发现 BLE 外设必须带 `LE General Discoverable` 标志（`0x02`）**：
+   因为我们把经典蓝牙 `Adapter1.Discoverable` 固定为 `False`，BlueZ 默认不会在 LE 广播 AD Flags 中置位
+   `0x02`——iOS 仍会显示，但 Windows 会直接过滤掉。在 `LEAdvertisement1` 上显式设置 `Discoverable=True`
+   与 `DiscoverableTimeout=0` 只置位 LE 标志，不会打开经典蓝牙广播。
+9. **为什么连接期间不保留第二条可连接广播实例**：虽然 CM0 BlueZ 报 `SupportedInstances=4`，但所有实例共享
+   同一公有 MAC 与同一套 `GattCharacteristic1`（`PropertiesChanged` 会群发给所有已连主机），且已配对的另一台
+   主机会在后台反复自动连上又被踢掉形成死循环。因此保持单连接策略，配对新主机前通过 `Alt+P` / 空槽 `Alt+2/3`
+   先断旧并临时屏蔽旧槽位，再开放广播。
 
 ## 渲染侧的两个约束
 

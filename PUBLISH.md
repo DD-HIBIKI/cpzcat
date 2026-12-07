@@ -9,13 +9,15 @@
 | 上架前审阅修正 | ✅ 已提交 `758213b`（12 文件 +246/−44，**未 push**） |
 | 静态验证 | ✅ 设备 `cargo check --release` / `cargo build --release` 零警告；`py_compile` 通过 |
 | CLI 探测 | ✅ `cpzcat --version` → `cpzcat 1.3.1` 立即退出，不碰 EGL/fb0/音频 |
-| 多设备切换实测 | ⬜ **未测**（`Alt+1/2/3` / `Alt+P` / `Alt+Backspace`） |
-| 3.5 mm 耳机插拔实测 | ⬜ **未测**（`EV_SW` / `SW_HEADPHONE_INSERT`） |
-| 重新编译并打包 `.deb` | ⬜ 待前两项通过后在设备上做 |
+| 3.5 mm 耳机插拔实测 | ✅ **已通过**（真机插拔正确触发 2D/3D 耳机与 `HP` 徽章） |
+| 蓝牙名统一与 Windows 发现修正 | ⬜ 代码已修（同步 `Adapter1.Alias=CPZ Cat` + `LEAdvertisement1.Discoverable=True` + HUD 占位名收敛），待真机复测 |
+| 多设备切换实测 | ⬜ **待测**（需先 `Alt+P` / `Alt+2` 断旧并开广播，再在 Windows PC 上搜索 `CPZ Cat`） |
+| 重新编译并打包 `.deb` | ⬜ 待真机复测通过后在设备上重编打包 |
 | 推送 GitHub / 提交商店 | ⬜ 待所有 gate 通过 |
 
 > ⚠️ 现阶段**不要上传**：商店文案与 `.deb` Description 已把「3 主机切换」「耳机自动戴耳机」
-> 写成既成功能。两项实测通过后即可提交；若任一不通过，先改这两处文案再上架。
+> 写成既成功能。耳机插拔已通过；待蓝牙名称一致性与多设备切换真机复测通过后即可重编打包提交；
+> 若多设备仍不通过，先收窄相关文案再上架。
 
 ## Package
 
@@ -80,6 +82,6 @@ Run before building the final store `.deb` and uploading to <https://dev.cardput
 
 ## Known loose ends
 
-- `cpzcat/src/hud.rs` 与 `cpzcat/src/main.rs` 里 HUD 主机的初始占位字符串仍是 `CPZ Keyboard`
-  （真机连上后会立即被真实设备名覆盖，仅断连时短暂可见）。属代码文案，未在本次文档提交中修改。
-- `bt-keyboard/cpzcat/scripts/pack_typing_sounds.py` 已改为读环境变量/参数，默认不再指向作者本机路径。
+- **蓝牙改名与 iOS 缓存**：`cpzbtkbd.py` 现已将 `LEAdvertisement1.LocalName` 与 BlueZ `Adapter1.Alias`（GAP `0x2A00` Device Name）以及 `cpzcat` HUD 初始占位名全部收敛为单一来源 `CPZ Cat`（可通过 `--name` 覆写）。但 iOS 会缓存已配对设备的旧名称（例如 `CPZ Keyboard`），升级/改名后**必须在手机蓝牙里「忽略此设备」再重新配对一次**才能看到新名。
+- **多设备配对顺序**：单连接 BLE 外设在已连主机时会主动关闭 LE 广播以防串键与抢连；配对第 2 / 第 3 台主机（如 Windows PC）前必须先在 CPZ 上按 **`Alt+P`**（或空槽 `Alt+2`/`Alt+3`）断开当前主机并开启可发现广播，再在新主机上搜索 `CPZ Cat`。
+- `cpzcat/scripts/pack_typing_sounds.py` 已改为读环境变量 `KUROCAT_SRC` / 命令行参数，默认不再指向作者本机路径。

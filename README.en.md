@@ -102,8 +102,21 @@ The package installs `/usr/local/bin/cpzcat` (renderer), `/usr/lib/cpzbtkbd/cpzb
 > Pairings are stored by BlueZ, so reboots don't need re-pairing. The app must stay in the foreground —
 > the launcher only delivers keys to the focused app.
 >
-> The device advertises as **CPZ Cat** (it used to be `CPZ Keyboard`). Renaming does not break existing
-> bonds; if your phone still shows the old name, forget the device and pair once more.
+> **Bluetooth device name**: On startup, `cpzbtkbd.py` sets both the LE advertising `LocalName` and BlueZ's
+> `Adapter1.Alias` (served over GAP `0x2A00` Device Name) to **CPZ Cat** (overrideable via `--name`).
+> iOS caches the old device name (such as `CPZ Keyboard`) for already-bonded peripherals — after renaming,
+> you **must tap "Forget This Device" on your phone and pair once more** to refresh the name.
+>
+> **Pairing & switching multiple hosts**: While an active host (e.g. your iPhone) is connected, CPZ Cat
+> intentionally stops LE advertising to prevent keystroke crosstalk and background reconnect fights, so a
+> second PC or tablet will not see it until you enter pairing mode. To add a 2nd or 3rd host:
+> 1. Press **`Alt + P`** on CPZ (or switch to an empty slot with **`Alt + 2`** / **`Alt + 3`**) — CPZ
+>    disconnects and temporarily shields the current host, selects an empty slot (cyan `PAIR..` lamp on
+>    the HUD), and starts discoverable LE advertising.
+> 2. On the new host (Windows PC / Mac / tablet / phone), scan for **`CPZ Cat`** and pair (on Windows 11,
+>    if it does not appear under Default discovery, set *Settings → Bluetooth & devices → Devices →
+>    Bluetooth devices discovery* to **Advanced**).
+> 3. Once paired, switch hosts anytime with **`Alt + 1`** / **`Alt + 2`** / **`Alt + 3`**.
 
 ### Shortcuts (all consumed locally, never sent to the host)
 

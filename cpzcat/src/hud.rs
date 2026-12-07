@@ -38,7 +38,7 @@ impl Default for HudState {
             connected: false,
             notify: false,
             sent: 0,
-            host: "CPZ Keyboard".to_string(),
+            host: "CPZ Cat".to_string(),
             active_slot: 1,
             slot_mask: 0,
             link_mode: "adv".to_string(),
