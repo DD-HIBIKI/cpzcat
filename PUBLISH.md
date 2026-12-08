@@ -6,18 +6,19 @@
 
 | Item | Value |
 |---|---|
-| 上架前审阅修正 | ✅ 已提交 `758213b`（12 文件 +246/−44，**未 push**） |
-| 静态验证 | ✅ 设备 `cargo check --release` / `cargo build --release` 零警告；`py_compile` 通过 |
-| CLI 探测 | ✅ `cpzcat --version` → `cpzcat 1.3.1` 立即退出，不碰 EGL/fb0/音频 |
-| 3.5 mm 耳机插拔实测 | ✅ **已通过**（真机插拔正确触发 2D/3D 耳机与 `HP` 徽章） |
-| 蓝牙名统一与 Windows 发现修正 | ⬜ 代码已修（同步 `Adapter1.Alias=CPZ Cat` + `LEAdvertisement1.Discoverable=True` + HUD 占位名收敛），待真机复测 |
-| 多设备切换实测 | ⬜ **待测**（需先 `Alt+P` / `Alt+2` 断旧并开广播，再在 Windows PC 上搜索 `CPZ Cat`） |
-| 重新编译并打包 `.deb` | ⬜ 待真机复测通过后在设备上重编打包 |
-| 推送 GitHub / 提交商店 | ⬜ 待所有 gate 通过 |
+| 上架前审阅修正 | ✅ `758213b`（12 文件，已推送） |
+| 静态验证 | ✅ `cargo check/build --release` 零警告；`py_compile` 通过 |
+| CLI 探测 | ✅ `cpzcat --version` 立即退出，不碰 EGL/fb0/音频 |
+| 3.5 mm 耳机插拔实测 | ✅ **已通过**（真机插拔 → 2D/3D 耳机形态与 `HP` 徽章正确） |
+| 蓝牙名统一 | ✅ **已通过**（`Adapter1.Alias=CPZ Cat` + GAP 0x2A00 一致，手机与 PC 均显示 `CPZ Cat`） |
+| 多设备切换实测 | ✅ **已通过**（`Alt+2` 断开旧主机并重开广播 → Windows 搜索 `CPZ Cat` 配对 → `Alt+1/2` 切回） |
+| Windows 连接与打字 | ✅ **已通过**（配对、连接、快打无丢键；后置 lecup 4s/5s + 22ms/18ms 分帧） |
+| BLE 断联修复 | ✅ **已通过**（`hcitool lecup` min=max=12/15ms、lat=0、6s 超时；Wi-Fi 共存下无秒级重连） |
+| 重新编译并打包 `.deb` | ✅ 设备上 `cargo build --release` + `make_package.py --version 1.3.1` |
+| 推送 GitHub | ✅ HEAD `83040a4`（https://github.com/DD-HIBIKI/cpzcat） |
+| 提交商店 | ⬜ **待提交**（见 `docs/STORE-LISTING.md` → 路线 A 网页端） |
 
-> ⚠️ 现阶段**不要上传**：商店文案与 `.deb` Description 已把「3 主机切换」「耳机自动戴耳机」
-> 写成既成功能。耳机插拔已通过；待蓝牙名称一致性与多设备切换真机复测通过后即可重编打包提交；
-> 若多设备仍不通过，先收窄相关文案再上架。
+> 所有功能 gate 已通过，可以上传商店。
 
 ## Package
 
