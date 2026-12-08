@@ -26,7 +26,7 @@
 |---|---|
 | Package Name (`package_name`) | `cpzcat` |
 | App Name (`app_name`) | `CPZ Cat` (`zh-CN`: `CPZ Cat 猫咪键盘`) |
-| Binary Name (`bin_name`) | `cpzcat` (launched via `/usr/local/bin/cpzbtkbd`) |
+| Binary Name (`bin_name`) | `cpzcat` (launched via `usr/share/APPLaunch/bin/cpzbtkbd`) |
 | Architecture | `arm64` |
 | Categories | `Utility`, `Entertainment` |
 | License | `MIT` |

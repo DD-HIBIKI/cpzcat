@@ -153,7 +153,7 @@ set -e
 echo "--- dpkg status ---"
 dpkg -s cpzcat | grep -E 'Package:|Status:|Version:|Architecture:'
 echo "--- installed files ---"
-ls -lh /usr/local/bin/cpzcat /usr/local/bin/cpzbtkbd /usr/lib/cpzbtkbd/cpzbtkbd.py \
+ls -lh /usr/share/APPLaunch/bin/cpzcat /usr/share/APPLaunch/bin/cpzbtkbd /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py \
        /usr/share/APPLaunch/applications/cpzcat.desktop \
        /usr/share/APPLaunch/share/images/cpzcat.png
 echo "--- legacy btkbd check ---"
@@ -163,7 +163,7 @@ if [ -e /usr/share/APPLaunch/applications/btkbd.desktop ] || [ -e /usr/share/APP
 else
     echo "OK: legacy btkbd.desktop / btkbd.png removed"
 fi
-md5sum /usr/lib/cpzbtkbd/cpzbtkbd.py /usr/local/bin/cpzcat
+md5sum /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py /usr/share/APPLaunch/bin/cpzcat
 "@ -replace "`r`n", "`n"
 
 $verifyScript | ssh -T $Dev "tr -d '\r' | bash -s"

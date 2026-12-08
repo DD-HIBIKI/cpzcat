@@ -82,8 +82,9 @@ sudo dpkg -i cpzcat_<ver>_arm64.deb
 sudo systemctl --user restart APPLaunch.service
 ```
 
-安装内容：`/usr/local/bin/cpzcat`（渲染器）、`/usr/lib/cpzbtkbd/cpzbtkbd.py`（BLE 键盘）、
-`/usr/local/bin/cpzbtkbd`（启动包装）、`cpzcat.desktop` + 图标。
+安装内容（全部在 `/usr/share/APPLaunch/` 下，符合商店路径规范）：
+`bin/cpzcat`（渲染器）、`lib/cpzcat/cpzbtkbd.py`（BLE 键盘）、`bin/cpzbtkbd`（启动包装）、
+`applications/cpzcat.desktop` + `share/images/cpzcat.png`。
 
 > 注：安装包不包含 `DEBIAN/postinst` 维护脚本；如开发机上曾安装过旧版 `btkbd.desktop` / `btkbd.png`，请手动删除：
 > `sudo rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png`

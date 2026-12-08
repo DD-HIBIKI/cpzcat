@@ -134,7 +134,7 @@
 
 ```sh
 # 在设备上
-/usr/local/bin/cpzcat --demo-snapshots /tmp/shots   # 21 帧 2D/3D 展示图
+/usr/share/APPLaunch/bin/cpzcat --demo-snapshots /tmp/shots   # 21 帧 2D/3D 展示图
 # 转成商店图：320x170 PNG，按上表重命名
 ```
 

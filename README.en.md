@@ -85,8 +85,9 @@ sudo dpkg -i cpzcat_<ver>_arm64.deb
 sudo systemctl --user restart APPLaunch.service
 ```
 
-The package installs `/usr/local/bin/cpzcat` (renderer), `/usr/lib/cpzbtkbd/cpzbtkbd.py` (BLE keyboard),
-`/usr/local/bin/cpzbtkbd` (wrapper), `cpzcat.desktop` and the launcher icon.
+Everything installs under `/usr/share/APPLaunch/` (AppStore path policy):
+`bin/cpzcat` (renderer), `lib/cpzcat/cpzbtkbd.py` (BLE keyboard), `bin/cpzbtkbd` (wrapper),
+`applications/cpzcat.desktop` and `share/images/cpzcat.png`.
 
 > Version and flags: `cpzcat --version` / `cpzcat --help` — they print and exit without
 > initialising the GPU, framebuffer, evdev headphone listener or audio.

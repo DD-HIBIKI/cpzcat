@@ -19,7 +19,7 @@ say() { printf '%s\n' "$*"; }
 md5of() { md5sum "$1" 2>/dev/null | awk '{print $1}'; }
 
 local_md5() { md5of "$SRC/cpzbtkbd.py"; }
-dev_md5()   { ssh "$DEV" 'md5sum /usr/lib/cpzbtkbd/cpzbtkbd.py 2>/dev/null' 2>/dev/null | awk '{print $1}'; }
+dev_md5()   { ssh "$DEV" 'md5sum /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py 2>/dev/null' 2>/dev/null | awk '{print $1}'; }
 
 # 把源码 + README/图标打成包，走 psh 的 stdin（base64）推过去，返回 PC 侧 md5
 push_pc() {

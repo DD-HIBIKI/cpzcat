@@ -22,21 +22,21 @@ scp -q "$DIR/cpzbtkbd.py" "$DIR/icon-100.png" "$DEV:/tmp/"
 cat > /tmp/cpzbtkbd-install.sh <<'REMOTE'
 #!/bin/sh
 set -e
-mkdir -p /usr/lib/cpzbtkbd
-install -m 755 /tmp/cpzbtkbd.py /usr/lib/cpzbtkbd/cpzbtkbd.py
+mkdir -p /usr/share/APPLaunch/lib/cpzcat /usr/share/APPLaunch/bin
+install -m 755 /tmp/cpzbtkbd.py /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py
 if [ -x /home/pi/cpzcat/target/release/cpzcat ]; then
-    install -m 755 /home/pi/cpzcat/target/release/cpzcat /usr/local/bin/cpzcat
+    install -m 755 /home/pi/cpzcat/target/release/cpzcat /usr/share/APPLaunch/bin/cpzcat
 fi
-printf '#!/bin/sh\nexec /usr/bin/python3 /usr/lib/cpzbtkbd/cpzbtkbd.py "$@"\n' \
-    > /usr/local/bin/cpzbtkbd
-chmod 755 /usr/local/bin/cpzbtkbd
+printf '#!/bin/sh\nexec /usr/bin/python3 /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py "$@"\n' \
+    > /usr/share/APPLaunch/bin/cpzbtkbd
+chmod 755 /usr/share/APPLaunch/bin/cpzbtkbd
 install -m 644 /tmp/icon-100.png /usr/share/APPLaunch/share/images/cpzcat.png
 cat > /usr/share/APPLaunch/applications/cpzcat.desktop <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=CPZ Cat
 Comment=KuroCat 2D animated BLE HID keyboard for Cardputer Zero
-Exec=/usr/local/bin/cpzbtkbd
+Exec=/usr/share/APPLaunch/bin/cpzbtkbd
 Icon=share/images/cpzcat.png
 Terminal=true
 Categories=Utility;
@@ -44,8 +44,8 @@ StartupNotify=false
 EOF
 chmod 644 /usr/share/APPLaunch/applications/cpzcat.desktop
 rm -f /usr/share/APPLaunch/applications/btkbd.desktop /usr/share/APPLaunch/share/images/btkbd.png
-ls -l /usr/lib/cpzbtkbd/cpzbtkbd.py /usr/local/bin/cpzbtkbd \
-      /usr/local/bin/cpzcat /usr/share/APPLaunch/share/images/cpzcat.png
+ls -l /usr/share/APPLaunch/lib/cpzcat/cpzbtkbd.py /usr/share/APPLaunch/bin/cpzbtkbd \
+      /usr/share/APPLaunch/bin/cpzcat /usr/share/APPLaunch/share/images/cpzcat.png
 REMOTE
 
 scp -q /tmp/cpzbtkbd-install.sh "$DEV:/tmp/cpzbtkbd-install.sh"

@@ -133,6 +133,7 @@ def notify_status(connected, notify, sent, passkey, host):
 
 def _find_cpzcat():
     cands = (
+        "/usr/share/APPLaunch/bin/cpzcat",
         "/usr/local/bin/cpzcat",
         "/home/pi/cpzcat/target/release/cpzcat",
         os.path.join(os.path.dirname(os.path.abspath(__file__)),

@@ -2,7 +2,7 @@
 Type=Application
 Name=CPZ Cat
 Comment=KuroCat 2D/3D animated BLE HID keyboard for Cardputer Zero
-Exec=/usr/local/bin/cpzbtkbd
+Exec=bin/cpzbtkbd
 Icon=share/images/cpzcat.png
 Terminal=false
 Categories=Utility;
